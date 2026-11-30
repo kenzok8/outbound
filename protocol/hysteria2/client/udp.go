@@ -304,8 +304,10 @@ func (u *udpConn) writeLocked(b []byte, addr string) (n int, err error) {
 	} else {
 		err = u.SendFunc(u.SendBuf, msg)
 	}
-	var errTooLarge *quic.DatagramTooLargeError
-	if errors.As(err, &errTooLarge) {
+	// errors.AsType rather than errors.As with a pointer target: that target
+	// escapes through the interface conversion, so the pointer variable cost a
+	// heap allocation on every send, including the no-error case.
+	if errTooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
 		// Message too large, try fragmentation
 		msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
 		fMsgs, fragErr := frag.FragUDPMessage(msg, int(errTooLarge.MaxDataLen))
