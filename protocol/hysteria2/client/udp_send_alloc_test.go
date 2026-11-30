@@ -24,12 +24,12 @@ func newSendTestUdpConn(send func([]byte, *protocol.UDPMessage) error) *udpConn 
 	}
 }
 
-// TestWriteLockedAllocatesOnlyTheMessage pins the unfragmented send path to a
-// single allocation, the UDPMessage handed to the transport. The too-large
-// check used errors.As with a pointer target, and that target escapes through
-// the interface conversion, so every send, including the no-error case, paid a
-// second allocation for one pointer.
-func TestWriteLockedAllocatesOnlyTheMessage(t *testing.T) {
+// TestWriteLockedAllocatesNothing pins the unfragmented send path to zero
+// allocations. Two per-send allocations used to hide here: the errors.As
+// pointer target, which escapes through the interface conversion, and the
+// message handed to the transport, which is now the connection's own and is
+// refilled for every datagram.
+func TestWriteLockedAllocatesNothing(t *testing.T) {
 	u := newSendTestUdpConn(func([]byte, *protocol.UDPMessage) error { return nil })
 	payload := make([]byte, 1000)
 	if _, err := u.writeLocked(payload, u.target); err != nil {
@@ -40,8 +40,42 @@ func TestWriteLockedAllocatesOnlyTheMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if allocs > 1 {
-		t.Fatalf("writeLocked allocates %.0f times per send, want 1", allocs)
+	if allocs > 0 {
+		t.Fatalf("writeLocked allocates %.0f times per send, want 0", allocs)
+	}
+}
+
+// TestWriteLockedRefillsTheReusedMessage checks the other side of reusing the
+// message: every datagram must reach the transport complete, with no field
+// left over from the previous one. The fake copies each message as it
+// arrives because the pointer is reused.
+func TestWriteLockedRefillsTheReusedMessage(t *testing.T) {
+	var seen []protocol.UDPMessage
+	u := newSendTestUdpConn(func(_ []byte, msg *protocol.UDPMessage) error {
+		seen = append(seen, *msg)
+		return nil
+	})
+	first := []byte("first datagram")
+	second := []byte("second datagram, longer")
+	for _, b := range [][]byte{first, second} {
+		if _, err := u.writeLocked(b, u.target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("transport saw %d messages, want 2", len(seen))
+	}
+	for i, want := range [][]byte{first, second} {
+		got := seen[i]
+		if got.SessionID != u.ID || got.FragCount != 1 || got.PacketID != 0 || got.FragID != 0 {
+			t.Errorf("message %d header = %+v", i, got)
+		}
+		if got.Release != nil {
+			t.Errorf("message %d carries a release callback on the send path", i)
+		}
+		if string(got.Data) != string(want) {
+			t.Errorf("message %d data = %q, want %q", i, got.Data, want)
+		}
 	}
 }
 
