@@ -59,7 +59,7 @@ import (
 // loopbackEchoTarget starts a TCP echo server; everything received is sent
 // back, and a peer half-close (FIN) is propagated back as EOF after the
 // remaining output is flushed.
-func loopbackEchoTarget(t *testing.T) net.Addr {
+func loopbackEchoTarget(t testing.TB) net.Addr {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -82,7 +82,7 @@ func loopbackEchoTarget(t *testing.T) net.Addr {
 }
 
 // startUDPEchoTarget echoes datagrams back to their sender.
-func startUDPEchoTarget(t *testing.T) net.Addr {
+func startUDPEchoTarget(t testing.TB) net.Addr {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -106,7 +106,7 @@ func startUDPEchoTarget(t *testing.T) net.Addr {
 
 // e2eSelfSignedCert mints the server certificate for the in-test QUIC
 // listener; the client runs with InsecureSkipVerify.
-func e2eSelfSignedCert(t *testing.T) tls.Certificate {
+func e2eSelfSignedCert(t testing.TB) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -135,7 +135,7 @@ func e2eSelfSignedCert(t *testing.T) tls.Certificate {
 
 // deadlineCtx bounds every dial in the e2e so a hung protocol layer fails the
 // test instead of hanging it.
-func deadlineCtx(t *testing.T) context.Context {
+func deadlineCtx(t testing.TB) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
@@ -523,7 +523,7 @@ func (st *hy2ConnState) closeAllSessions() {
 
 // hy2Server is the in-test Hysteria2 server.
 type hy2Server struct {
-	t          *testing.T
+	t          testing.TB
 	password   string
 	rejectAuth bool
 	obfsPSK    []byte
@@ -535,6 +535,7 @@ type hy2Server struct {
 
 	srv     *http3.Server
 	pktConn net.PacketConn
+	listen  func() (net.PacketConn, error)
 }
 
 // hy2ServerOption configures the in-test server.
@@ -543,18 +544,32 @@ type hy2ServerOption func(*hy2Server)
 // withRejectAuth makes the server answer every auth with 401.
 func withRejectAuth() hy2ServerOption { return func(s *hy2Server) { s.rejectAuth = true } }
 
+// withListen supplies the server's socket instead of a fresh listen, so a
+// test can observe the calls the transport makes on it.
+func withListen(listen func() (net.PacketConn, error)) hy2ServerOption {
+	return func(s *hy2Server) { s.listen = listen }
+}
+
 // withObfs enables salamander packet obfuscation on the server socket.
 func withObfs(psk []byte) hy2ServerOption { return func(s *hy2Server) { s.obfsPSK = psk } }
 
 // startHysteria2Server runs the in-test server on a real loopback UDP socket
 // and returns its address.
-func startHysteria2Server(t *testing.T, password string, opts ...hy2ServerOption) string {
+func startHysteria2Server(t testing.TB, password string, opts ...hy2ServerOption) string {
 	t.Helper()
 	s := &hy2Server{t: t, password: password, conns: make(map[quic.ConnectionTracingID]*hy2ConnState)}
 	for _, opt := range opts {
 		opt(s)
 	}
-	pkt, err := net.ListenPacket("udp", "127.0.0.1:0")
+	var (
+		pkt net.PacketConn
+		err error
+	)
+	if s.listen != nil {
+		pkt, err = s.listen()
+	} else {
+		pkt, err = net.ListenPacket("udp", "127.0.0.1:0")
+	}
 	if err != nil {
 		t.Fatalf("hysteria2 listen: %v", err)
 	}
@@ -732,15 +747,20 @@ func (s *hy2Server) takeConnStates() []*hy2ConnState {
 // newHysteria2ClientDialerFromLink builds the dae-side dialer for a
 // hysteria2:// link: dialer/hysteria2.FromLink over a direct dialer. extra
 // carries query parameters (obfs=..., etc.).
-func newHysteria2ClientDialerFromLink(t *testing.T, proxyAddr, user, password, extra string) netproxy.Dialer {
+func newHysteria2ClientDialerFromLink(t testing.TB, proxyAddr, user, password, extra string) netproxy.Dialer {
+	t.Helper()
+	direct, _ := dialer.NewDirectDialer(&dialer.ExtraOption{}, false)
+	return newHysteria2ClientDialerOver(t, direct, proxyAddr, user, password, extra)
+}
+
+// newHysteria2ClientDialerOver is newHysteria2ClientDialerFromLink over a
+// caller-supplied dialer, so a test can observe the UDP conn it hands out.
+func newHysteria2ClientDialerOver(t testing.TB, nextDialer netproxy.Dialer, proxyAddr, user, password, extra string) netproxy.Dialer {
 	t.Helper()
 	link := fmt.Sprintf("hysteria2://%s:%s@%s?sni=example.com&insecure=1%s", user, password, proxyAddr, extra)
 	d, _, err := dialerhysteria2.NewHysteria2(
 		&dialer.ExtraOption{AllowInsecure: true},
-		func() netproxy.Dialer {
-			direct, _ := dialer.NewDirectDialer(&dialer.ExtraOption{}, false)
-			return direct
-		}(),
+		nextDialer,
 		link,
 	)
 	if err != nil {
@@ -757,7 +777,7 @@ func newHysteria2ClientDialerFromLink(t *testing.T, proxyAddr, user, password, e
 // verifyRelayRoundTrip writes a large deterministic payload through c while
 // concurrently reading it back and checking every byte. Large enough to cross
 // QUIC stream buffer and write-boundary sizes.
-func verifyRelayRoundTrip(t *testing.T, c netproxy.Conn, total int) {
+func verifyRelayRoundTrip(t testing.TB, c netproxy.Conn, total int) {
 	t.Helper()
 	payload := make([]byte, 64<<10)
 	for i := range payload {

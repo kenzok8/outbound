@@ -91,6 +91,10 @@ func (o *salamanderObfuscator) Deobfuscate(in, out []byte) int {
 	return outLen
 }
 
+func (o *salamanderObfuscator) Overhead() int {
+	return smSaltLen
+}
+
 func (o *salamanderObfuscator) keyLocked(salt []byte) [smKeyLen]byte {
 	copy(o.keyInput[len(o.PSK):], salt[:smSaltLen])
 	return blake2b.Sum256(o.keyInput)
