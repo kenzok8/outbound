@@ -46,7 +46,12 @@ type udpConn struct {
 	SendBuf   []byte
 	SendFunc  func([]byte, *protocol.UDPMessage) error
 	CloseFunc func()
-	closed    atomic.Bool
+	// sendMsg is the message writeLocked serializes into SendBuf. It is reused
+	// under writeMu, so the send path allocates nothing per datagram. That is
+	// only sound while SendFunc consumes a message synchronously and does not
+	// retain it; the transport's SendMessage serializes and returns.
+	sendMsg protocol.UDPMessage
+	closed  atomic.Bool
 
 	// transportDone is closed when the underlying QUIC transport connection
 	// is permanently closed.  Allows upstream consumers (e.g. dae UdpEndpoint)
@@ -287,8 +292,10 @@ func (u *udpConn) writeLocked(b []byte, addr string) (n int, err error) {
 		return 0, coreErrs.ClosedError{}
 	}
 
-	// Try no frag first
-	msg := &protocol.UDPMessage{
+	// Try no frag first. The whole-struct assignment resets every field,
+	// including Release.
+	msg := &u.sendMsg
+	*msg = protocol.UDPMessage{
 		SessionID: u.ID,
 		PacketID:  0,
 		FragID:    0,
@@ -304,8 +311,10 @@ func (u *udpConn) writeLocked(b []byte, addr string) (n int, err error) {
 	} else {
 		err = u.SendFunc(u.SendBuf, msg)
 	}
-	var errTooLarge *quic.DatagramTooLargeError
-	if errors.As(err, &errTooLarge) {
+	// errors.AsType rather than errors.As with a pointer target: that target
+	// escapes through the interface conversion, so the pointer variable cost a
+	// heap allocation on every send, including the no-error case.
+	if errTooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
 		// Message too large, try fragmentation
 		msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
 		fMsgs, fragErr := frag.FragUDPMessage(msg, int(errTooLarge.MaxDataLen))

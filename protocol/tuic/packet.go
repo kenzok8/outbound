@@ -824,8 +824,9 @@ func (q *quicStreamPacketConn) WriteTo(p []byte, addr string) (n int, err error)
 			return
 		}
 		err = q.quicConn.SendDatagram(buf.Bytes())
-		var tooLarge *quic.DatagramTooLargeError
-		if errors.As(err, &tooLarge) {
+		// errors.AsType rather than errors.As with a pointer target: the
+		// target escapes and would allocate on every datagram send.
+		if tooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
 			firstHeaderLen := packet.BytesLen() - len(packet.DATA)
 			fragSize := int(tooLarge.MaxDataLen) - firstHeaderLen
 			if q.maxUdpRelayPacketSize > 0 && fragSize > q.maxUdpRelayPacketSize {
