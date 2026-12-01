@@ -425,7 +425,13 @@ func TestCloseDuringDialCancelsHandshake(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	close(release)
+	// The barrier stays shut on purpose. barrierDialer selects between release
+	// and ctx.Done(), so releasing it right after Close leaves both cases ready
+	// and Go picks one at random. The release branch hands back a live
+	// candidate, which the handshake is then right to discard and close, so the
+	// assertion below would depend on that coin flip rather than on Close having
+	// cancelled the dial. With the barrier shut, cancellation is the only way
+	// out of the dial, which is exactly the behaviour under test.
 
 	select {
 	case err := <-errCh:
