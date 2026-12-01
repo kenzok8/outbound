@@ -23,13 +23,38 @@ type Dialer struct {
 	skipVerify bool
 }
 
+// bufferedConn serves the bytes the handshake pre-read behind the 101
+// response through a bufio.Reader, and keeps that reader only while it still
+// holds such bytes. Once a Read has handed out the last of them the reader is
+// dropped and later reads go straight to the wrapped conn: the 32 KiB buffer
+// earns its keep only while it carries data the wrapped conn can no longer
+// supply, whereas an upgraded connection used to pin it for its whole life,
+// idle or not. That leaves the conn in the same steady state DialContext
+// already returns when the handshake pre-read nothing; the protocol layer
+// above adds its own read buffer (netproxy.NewBufferedReaderConn) when it
+// relies on coalesced reads.
 type bufferedConn struct {
 	netproxy.Conn
-	reader *bufio.Reader
+	reader *bufio.Reader // nil once its pre-read bytes have been handed out
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
-	return c.reader.Read(p)
+	if c.reader == nil {
+		return c.Conn.Read(p)
+	}
+	n, err := c.reader.Read(p)
+	if c.reader.Buffered() == 0 {
+		// Nothing pre-read is left, so the wrapped conn is the only remaining
+		// source: release the reader and its buffer instead of carrying them
+		// for the rest of the connection. A Read returning with an empty
+		// buffer may leave the wrapped conn's error pending inside the reader
+		// (bytes and error delivered together), which bufio would replay on
+		// the next call; dropping it loses that replay, which is safe for the
+		// conns httpupgrade runs over: TCP and TLS keep reporting EOF, close
+		// and deadline errors from their own state.
+		c.reader = nil
+	}
+	return n, err
 }
 
 func (c *bufferedConn) CloseWrite() error {

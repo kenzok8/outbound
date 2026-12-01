@@ -18,7 +18,9 @@ import (
 
 var (
 	_ netproxy.Conn               = (*stream)(nil)
+	_ netproxy.ReadBufferer       = (*stream)(nil)
 	_ netproxy.PacketConn         = (*packetStream)(nil)
+	_ netproxy.ReadBufferer       = (*packetStream)(nil)
 	_ netproxy.TransportLifecycle = (*packetStream)(nil)
 )
 
@@ -26,7 +28,7 @@ type stream struct {
 	*session
 
 	inbound   chan pool.PB
-	readBuf   []byte
+	readBuf   []byte  // unread plaintext of the current chunk; nil when empty
 	readBufPB pool.PB // pool buffer backing readBuf; nil when readBuf is empty or not pool-backed
 
 	writeMutex sync.Mutex
@@ -108,10 +110,45 @@ func (c *stream) Read(b []byte) (n int, err error) {
 	return c.readLocked(b)
 }
 
+// ReadBuffered implements netproxy.ReadBufferer. It reports the decrypted
+// payload bytes still held in readBuf: while it is non-empty, the next Read
+// returns exactly that many bytes (into a large enough buffer) from memory,
+// without touching inbound, the session or the network.
+//
+// Only the stream's own remainder is counted:
+//
+//   - Chunks already queued in inbound are this stream's plaintext as well,
+//     but a channel cannot be peeked, so their size is unknown until one is
+//     taken. Leaving them out keeps the count exact and makes the hint a lower
+//     bound only: zero does not promise that the next Read blocks.
+//   - Nothing below the stream is this stream's to promise. The session conn
+//     (a buffered TLS conn shared by every stream) holds ciphertext records,
+//     and the frames TLS has decrypted are unattributed until the session
+//     loop parses them; that loop may itself be parked in another stream's
+//     enqueue (inbound is capped at 16 chunks). Counting any of it would
+//     report bytes a Read might still wait for, so a copy loop must never
+//     see it as immediately available.
+//
+// It never waits: while a Read or Close holds the reader side it reports
+// zero, which is exact for a Read parked in nextChunkLocked (readBuf is empty
+// whenever readLocked waits) and merely conservative for the moment a Read
+// spends copying out of readBuf.
+func (c *stream) ReadBuffered() int {
+	if !c.readMutex.TryLock() {
+		return 0
+	}
+	defer c.readMutex.Unlock()
+	return len(c.readBuf)
+}
+
+// readLocked copies from readBuf and refills it from inbound. A pool buffer
+// goes back to the pool together with the slice that aliases it: readBuf is
+// set to nil wherever readBufPB is returned, here and in closeLocal.
 func (c *stream) readLocked(b []byte) (n int, err error) {
 	for len(c.readBuf) == 0 {
 		// Return the previous pool buffer before getting a new chunk.
 		if c.readBufPB != nil {
+			c.readBuf = nil
 			pool.Put(c.readBufPB)
 			c.readBufPB = nil
 		}
@@ -129,6 +166,10 @@ func (c *stream) readLocked(b []byte) (n int, err error) {
 	n = copy(b, c.readBuf)
 	c.readBuf = c.readBuf[n:]
 	if len(c.readBuf) == 0 && c.readBufPB != nil {
+		// The drained slice (empty, but still carrying the pool buffer's base
+		// pointer and capacity) kept the returned buffer reachable for the
+		// stream's whole life: 256 drained streams pinned 8 MiB.
+		c.readBuf = nil
 		pool.Put(c.readBufPB)
 		c.readBufPB = nil
 	}
@@ -333,6 +374,15 @@ func (ps *packetStream) TransportDone() <-chan struct{} {
 func (ps *packetStream) Read(p []byte) (n int, err error) {
 	n, _, err = ps.ReadFrom(p)
 	return n, err
+}
+
+// ReadBuffered reports zero for datagram streams, overriding the stream
+// count: ReadFrom frames readBuf as length-prefixed datagrams, so a remainder
+// can be the partial payload of the datagram being assembled, whose
+// completion still waits on the next chunk. The byte count would not promise
+// a Read that completes without the session.
+func (ps *packetStream) ReadBuffered() int {
+	return 0
 }
 
 func (ps *packetStream) ReadFrom(p []byte) (int, netip.AddrPort, error) {
