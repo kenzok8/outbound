@@ -15,7 +15,7 @@ func benchUDPPair(b *testing.B) (server, client *net.UDPConn) {
 	}
 	cli, err := net.DialUDP("udp", nil, srv.LocalAddr().(*net.UDPAddr))
 	if err != nil {
-		srv.Close()
+		_ = srv.Close()
 		b.Fatalf("DialUDP: %v", err)
 	}
 	b.Cleanup(func() {

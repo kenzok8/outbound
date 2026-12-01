@@ -48,7 +48,7 @@ func newRawReadState(c *directPacketConn) *rawReadState {
 	if c.UDPConn != nil {
 		// A nil UDPConn (or one without a descriptor) keeps raw == nil and
 		// falls back to Go's own path, which reports the same error as before.
-		st.raw, _ = c.UDPConn.SyscallConn()
+		st.raw, _ = c.SyscallConn()
 	}
 	st.cb = st.readFD
 	return st
