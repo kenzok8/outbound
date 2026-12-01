@@ -38,6 +38,12 @@ func NewPacketConn(c netproxy.PacketConn, proto IProtocol, tgt string) (*PacketC
 // the declaration — belong to that transport, not to this wrapper.
 // Production wraps shadowsocks_stream.DialUdpTransport here, whose own
 // forward would otherwise be erased by this outer layer.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *PacketConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.PacketConn)
+}
+
 func (c *PacketConn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.PacketConn)
 }

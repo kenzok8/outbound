@@ -63,6 +63,12 @@ func (f *UnderlyingConnForwarder) IntrinsicConn() Conn {
 // declaration of the wrapped conn; embedding the Conn interface promotes
 // SetWriteDeadline but not this optional method, so without the forward the
 // declaration is erased at this wrapper.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (f *UnderlyingConnForwarder) ReadDeadlineClosesSession() bool {
+	return ReadDeadlineClosesSession(f.Conn)
+}
+
 func (f *UnderlyingConnForwarder) WriteDeadlineClosesSession() bool {
 	return WriteDeadlineClosesSession(f.Conn)
 }

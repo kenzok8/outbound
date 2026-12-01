@@ -123,6 +123,12 @@ func (c *udpUnderlayConn) RemoteAddr() net.Addr {
 	return nil
 }
 
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *udpUnderlayConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.Conn)
+}
+
 func (c *udpUnderlayConn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.Conn)
 }
@@ -501,6 +507,12 @@ func (c *UdpConn) RegisterPacketReceiver(handler netproxy.PacketReceiveHandler) 
 		return nil, false
 	}
 	return netproxy.RegisterMappedPacketReceiver(receiver, handler, c.mapReceivedPacket)
+}
+
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *UdpConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.underlay())
 }
 
 func (c *UdpConn) WriteDeadlineClosesSession() bool {

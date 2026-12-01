@@ -88,6 +88,12 @@ func NewUdpConn(c netproxy.PacketConn, cipher *ciphers.StreamCipher, defaultAddr
 // delegated to the underlying PacketConn unchanged, so the semantics — and
 // the declaration — belong to that transport, not to this wrapper. The
 // UdpTransportConn dialer wrapper embeds *UdpConn and inherits this forward.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *UdpConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.PacketConn)
+}
+
 func (c *UdpConn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.PacketConn)
 }

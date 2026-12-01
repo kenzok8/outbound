@@ -100,6 +100,12 @@ func (c *TCPConn) CloseWrite() error {
 // forward a session-closing inner conn (TUIC, hysteria2) would be invisible to
 // deadline-arming callers and they would arm a destructive timer believing it
 // was an ordinary write deadline.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *TCPConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.Conn)
+}
+
 func (c *TCPConn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.Conn)
 }

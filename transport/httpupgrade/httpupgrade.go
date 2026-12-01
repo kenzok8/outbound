@@ -40,6 +40,12 @@ func (c *bufferedConn) CloseWrite() error {
 // forwarding the declaration of the wrapped conn: embedding netproxy.Conn
 // promotes SetWriteDeadline but not this optional method, so the inner
 // conn's destructive-deadline declaration would otherwise be erased here.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *bufferedConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.Conn)
+}
+
 func (c *bufferedConn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.Conn)
 }

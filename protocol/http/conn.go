@@ -156,6 +156,21 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 // SetWriteDeadline (the deadline may target a different inner conn after a
 // handshake retry), so the optional declaration must be forwarded explicitly or
 // a session-closing inner conn becomes invisible to deadline-arming callers.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *Conn) ReadDeadlineClosesSession() bool {
+	conn, h2 := c.currentConn()
+	if conn == nil {
+		return false
+	}
+	if h2 {
+		// The HTTP/2 transport multiplexes every flow onto one session, so the
+		// deadline applies to this flow's stream rather than ending the session.
+		return false
+	}
+	return netproxy.ReadDeadlineClosesSession(conn)
+}
+
 func (c *Conn) WriteDeadlineClosesSession() bool {
 	conn, h2 := c.currentConn()
 	if conn == nil {

@@ -52,6 +52,12 @@ type Conn struct {
 // WriteDeadlineClosesSession implements netproxy.WriteDeadlineBehavior by
 // forwarding the declaration of the wrapped conn. This type embeds net.Conn,
 // so SetWriteDeadline is promoted while the optional declaration is not.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (m *Conn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(m.Conn)
+}
+
 func (m *Conn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(m.Conn)
 }

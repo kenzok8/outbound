@@ -247,6 +247,12 @@ func (pc *PktConn) TransportDone() <-chan struct{} {
 // forwarding the declaration of the wrapped transport: SetWriteDeadline is
 // delegated to the underlying PacketConn unchanged, so the semantics — and
 // the declaration — belong to that transport, not to this wrapper.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (pc *PktConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(pc.PacketConn)
+}
+
 func (pc *PktConn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(pc.PacketConn)
 }

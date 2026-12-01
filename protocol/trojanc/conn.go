@@ -84,6 +84,12 @@ func (c *Conn) CloseWrite() error {
 // delegated to the underlying netproxy.Conn unchanged, so the semantics —
 // and the declaration — belong to that conn. The UDP PacketConn embeds
 // *Conn and inherits this forward.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *Conn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.Conn)
+}
+
 func (c *Conn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.Conn)
 }
