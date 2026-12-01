@@ -3,11 +3,13 @@
 package direct
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/logger"
@@ -236,12 +238,16 @@ func (r *packetReceiverRegistry) fetch(entry *directPacketReceiverEntry) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	entry.pending = entry.pending[:0]
+	// Scratch for the two raw syscalls below; see directPacketReceiverPeekLen
+	// and directPacketReceiverRecvfrom. It stays on the stack.
+	var peek [1]byte
+	var name unix.RawSockaddrAny
+	var nameLen uint32
 	for range directPacketReceiverBatchSize {
 		if !entry.active.Load() {
 			return
 		}
-		var peek [1]byte
-		packetLen, _, err := unix.Recvfrom(entry.fd, peek[:], unix.MSG_DONTWAIT|unix.MSG_PEEK|unix.MSG_TRUNC)
+		packetLen, err := directPacketReceiverPeekLen(entry.fd, &peek)
 		if err != nil {
 			if err == unix.EAGAIN || err == unix.EWOULDBLOCK || err == unix.EINTR {
 				if err == unix.EINTR {
@@ -260,7 +266,7 @@ func (r *packetReceiverRegistry) fetch(entry *directPacketReceiverEntry) {
 			}
 		}
 		buf := pool.GetFullCap(bufSize)
-		n, sockaddr, err := unix.Recvfrom(entry.fd, buf, unix.MSG_DONTWAIT)
+		n, err := directPacketReceiverRecvfrom(entry.fd, buf, &name, &nameLen)
 		if err != nil {
 			pool.Put(buf)
 			if err == unix.EAGAIN || err == unix.EWOULDBLOCK || err == unix.EINTR {
@@ -273,10 +279,10 @@ func (r *packetReceiverRegistry) fetch(entry *directPacketReceiverEntry) {
 			return
 		}
 
-		from, ok := directPacketReceiverAddrPort(sockaddr)
+		from, ok := directPacketReceiverAddrPort(&name)
 		if !ok {
 			pool.Put(buf)
-			entry.pending = append(entry.pending, netproxy.NewReceivedPacket(nil, netip.AddrPort{}, fmt.Errorf("unsupported direct UDP peer address %T", sockaddr), nil))
+			entry.pending = append(entry.pending, netproxy.NewReceivedPacket(nil, netip.AddrPort{}, fmt.Errorf("unsupported direct UDP peer address family %d", name.Addr.Family), nil))
 			return
 		}
 		packet := netproxy.NewReceivedPacket(buf[:n], from, nil, func() {
@@ -434,22 +440,66 @@ func directPacketReceiverFD(conn *directPacketConn) (int, error) {
 	return fd, nil
 }
 
-func directPacketReceiverAddrPort(sockaddr unix.Sockaddr) (netip.AddrPort, bool) {
-	switch addr := sockaddr.(type) {
-	case *unix.SockaddrInet4:
-		return netip.AddrPortFrom(netip.AddrFrom4(addr.Addr), uint16(addr.Port)), true
-	case *unix.SockaddrInet6:
-		return netip.AddrPortFrom(netip.AddrFrom16(addr.Addr), uint16(addr.Port)), true
-	case *unix.SockaddrUnix:
-		// Production sockets are UDP; unnamed unix datagrams are used by
-		// tests to inject oversize payloads past this environment's
-		// loopback UDP ~1472-byte ceiling.
+// directPacketReceiverPeekLen returns the length of the oldest datagram
+// queued on fd without consuming it (MSG_PEEK|MSG_TRUNC), with the same
+// non-blocking and errno behaviour as unix.Recvfrom. It goes through the raw
+// syscall ABI with a NULL source address: fetch never looks at the peer
+// address of this probe, and unix.Recvfrom would have the kernel copy it,
+// heap-allocate its address buffer and then issue getsockopt(SO_PROTOCOL) to
+// decode it. scratch is written by the kernel and never read.
+func directPacketReceiverPeekLen(fd int, scratch *[1]byte) (int, error) {
+	n, _, errno := unix.Syscall6(unix.SYS_RECVFROM, uintptr(fd), uintptr(unsafe.Pointer(&scratch[0])), 1,
+		unix.MSG_DONTWAIT|unix.MSG_PEEK|unix.MSG_TRUNC, 0, 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
+}
+
+// directPacketReceiverRecvfrom reads one datagram from fd into the non-empty
+// buf with MSG_DONTWAIT, with the same errno behaviour as unix.Recvfrom, and
+// leaves the kernel's source address in name for directPacketReceiverAddrPort.
+// It replaces unix.Recvfrom on the hot path: that function heap-allocates its
+// address buffer and the Sockaddr it decodes from it, and on INET sockets
+// also issues getsockopt(SO_PROTOCOL) per datagram to tell L2TP apart from
+// UDP. A registered socket is always UDP, so the family the kernel wrote is
+// all the decoding needs. name and nameLen are reset here; the kernel's
+// addrlen is a 32-bit int on every Linux ABI.
+func directPacketReceiverRecvfrom(fd int, buf []byte, name *unix.RawSockaddrAny, nameLen *uint32) (int, error) {
+	*name = unix.RawSockaddrAny{}
+	*nameLen = unix.SizeofSockaddrAny
+	n, _, errno := unix.Syscall6(unix.SYS_RECVFROM, uintptr(fd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)),
+		unix.MSG_DONTWAIT, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(nameLen)))
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
+}
+
+// directPacketReceiverAddrPort decodes the source address
+// directPacketReceiverRecvfrom left in name. Production sockets are UDP; an
+// unnamed SOCK_DGRAM socketpair (used by tests to inject oversize payloads
+// past this environment's loopback UDP ceiling) reports no usable peer, which
+// maps to an empty AddrPort as it always did.
+func directPacketReceiverAddrPort(name *unix.RawSockaddrAny) (netip.AddrPort, bool) {
+	switch name.Addr.Family {
+	case unix.AF_UNSPEC, unix.AF_UNIX:
 		return netip.AddrPort{}, true
-	case nil:
-		// Recvfrom on a connected socket (including SOCK_DGRAM socketpair)
-		// reports no peer address.
-		return netip.AddrPort{}, true
+	case unix.AF_INET:
+		addr := (*unix.RawSockaddrInet4)(unsafe.Pointer(name))
+		return netip.AddrPortFrom(netip.AddrFrom4(addr.Addr), directPacketReceiverPort(&addr.Port)), true
+	case unix.AF_INET6:
+		addr := (*unix.RawSockaddrInet6)(unsafe.Pointer(name))
+		return netip.AddrPortFrom(netip.AddrFrom16(addr.Addr), directPacketReceiverPort(&addr.Port)), true
 	default:
 		return netip.AddrPort{}, false
 	}
+}
+
+// directPacketReceiverPort reads a RawSockaddrInet Port field, which the
+// kernel stores in network byte order, in the endian-independent way
+// x/sys/unix does.
+func directPacketReceiverPort(port *uint16) uint16 {
+	b := (*[2]byte)(unsafe.Pointer(port))
+	return binary.BigEndian.Uint16(b[:])
 }
