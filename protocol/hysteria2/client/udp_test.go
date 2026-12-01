@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -687,6 +688,11 @@ func TestUDPConnDeadlineClosesSession(t *testing.T) {
 	}
 }
 
+// A read deadline armed while a read is already parked must wake that read and
+// surface as a deadline expiry rather than as closure. It must NOT close the
+// session: every UDP flow multiplexed on this conn would go down with it, which
+// is why the destructive behaviour moved to SetWriteDeadline (declared through
+// WriteDeadlineClosesSession).
 func TestUDPConnDeadlineCanBeAppliedWhileReadIsPending(t *testing.T) {
 	var closes atomic.Int32
 	var closeOnce sync.Once
@@ -714,14 +720,14 @@ func TestUDPConnDeadlineCanBeAppliedWhileReadIsPending(t *testing.T) {
 
 	select {
 	case err := <-errCh:
-		if err != io.EOF {
-			t.Fatalf("ReadFrom() error = %T %v, want EOF after close", err, err)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("ReadFrom() error = %T %v, want os.ErrDeadlineExceeded", err, err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("ReadFrom did not unblock after deadline closed the session")
+		t.Fatal("ReadFrom did not unblock after the read deadline was armed")
 	}
-	if got := closes.Load(); got != 1 {
-		t.Fatalf("CloseFunc calls after pending read deadline = %d, want 1", got)
+	if got := closes.Load(); got != 0 {
+		t.Fatalf("CloseFunc calls after a read deadline = %d, want 0: a read deadline must not end the session", got)
 	}
 }
 

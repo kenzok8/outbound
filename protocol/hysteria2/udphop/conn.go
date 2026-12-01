@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -73,6 +74,16 @@ type udpHopPacketConn struct {
 	closed    bool
 
 	bufPool *hopBufPool
+
+	// readDeadlineNano is the caller-armed read deadline (unix nanoseconds,
+	// 0 = none); deadlineChanged wakes a blocked ReadFrom/ReadBatch so it can
+	// re-evaluate. The underlying socket deadline cannot serve this purpose:
+	// recvLoop treats a timeout on a still-live conn as transient and retries,
+	// so the socket error never reaches the consumer and a reader would block
+	// forever. Keeping the deadline here also keeps it non-destructive, which
+	// is what net.PacketConn promises.
+	readDeadlineNano atomic.Int64
+	deadlineChanged  chan struct{}
 }
 
 // hopBufPool recycles the udpBufferSize receive buffers. sync.Pool is cleared
@@ -183,6 +194,8 @@ func NewUDPHopPacketConnContext(ctx context.Context, addr *UDPHopAddr, hopInterv
 		recvQueue:   make(chan *udpPacket, packetQueueSize),
 		closeChan:   make(chan struct{}),
 		bufPool:     newHopBufPool(),
+
+		deadlineChanged: make(chan struct{}, 1),
 	}
 	go hConn.recvLoop(curConn)
 	go hConn.hopLoop()
@@ -433,8 +446,10 @@ func (u *udpHopPacketConn) context() context.Context {
 
 func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	for {
+		timer, timeout := u.readTimeout()
 		select {
 		case p := <-u.recvQueue:
+			stopReadTimer(timer)
 			if p.Err != nil {
 				return 0, nil, p.Err
 			}
@@ -450,7 +465,13 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 			}
 			return n, addr, nil
 		case <-u.closeChan:
+			stopReadTimer(timer)
 			return 0, nil, net.ErrClosed
+		case <-u.deadlineChanged:
+			stopReadTimer(timer)
+			continue
+		case <-timeout:
+			return 0, nil, os.ErrDeadlineExceeded
 		}
 	}
 }
@@ -517,8 +538,10 @@ func (u *udpHopPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) 
 	if len(ms) == 0 {
 		return 0, nil
 	}
+	timer, timeout := u.readTimeout()
 	select {
 	case p := <-u.recvQueue:
+		stopReadTimer(timer)
 		if p.Err != nil {
 			return 0, p.Err
 		}
@@ -538,7 +561,13 @@ func (u *udpHopPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) 
 		}
 		return count, nil
 	case <-u.closeChan:
+		stopReadTimer(timer)
 		return 0, net.ErrClosed
+	case <-u.deadlineChanged:
+		stopReadTimer(timer)
+		return u.ReadBatch(ms, flags)
+	case <-timeout:
+		return 0, os.ErrDeadlineExceeded
 	}
 }
 
@@ -610,13 +639,42 @@ func (u *udpHopPacketConn) SetDeadline(t time.Time) error {
 	return u.currentConn.SetDeadline(t)
 }
 
+// SetReadDeadline arms the caller-visible read deadline.
+//
+// The deadline is enforced here, on the consumer side, and is deliberately not
+// forwarded to the underlying sockets. Forwarding only ever produced a socket
+// timeout that recvLoop swallowed for a live conn; enforcing it in ReadFrom and
+// ReadBatch makes the deadline actually observable. It also keeps the deadline
+// non-destructive: expiry fails the pending read and leaves the transport, its
+// hop schedule, and every queued datagram untouched.
 func (u *udpHopPacketConn) SetReadDeadline(t time.Time) error {
-	u.connMutex.RLock()
-	defer u.connMutex.RUnlock()
-	if u.prevConn != nil {
-		_ = u.prevConn.SetReadDeadline(t)
+	var nano int64
+	if !t.IsZero() {
+		nano = t.UnixNano()
 	}
-	return u.currentConn.SetReadDeadline(t)
+	u.readDeadlineNano.Store(nano)
+	select {
+	case u.deadlineChanged <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// readTimeout arms a timer for the current read deadline. timeout is nil when no
+// deadline is set, so a select on it blocks on the queue alone.
+func (u *udpHopPacketConn) readTimeout() (*time.Timer, <-chan time.Time) {
+	nano := u.readDeadlineNano.Load()
+	if nano == 0 {
+		return nil, nil
+	}
+	timer := time.NewTimer(time.Until(time.Unix(0, nano)))
+	return timer, timer.C
+}
+
+func stopReadTimer(timer *time.Timer) {
+	if timer != nil {
+		timer.Stop()
+	}
 }
 
 func (u *udpHopPacketConn) SetWriteDeadline(t time.Time) error {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -78,6 +79,27 @@ type udpConn struct {
 	defaultTargetAddr netip.AddrPort
 	receiverMu        sync.Mutex
 	receiver          netproxy.PacketReceiveHandler
+
+	// readDeadline is the caller-armed read deadline (unix nanoseconds, 0 =
+	// none); deadlineChanged wakes a blocked ReadFrom so it re-evaluates when
+	// the deadline moves. Enforcing the deadline here, instead of through the
+	// session-wide write timer, keeps a bounded read from destroying the
+	// session: every UDP flow multiplexed on this conn keeps running.
+	readDeadline    atomic.Int64
+	deadlineChanged chan struct{}
+	deadlineOnce    sync.Once
+}
+
+// deadlineSignal returns the wake channel, creating it on first use so a
+// zero-value udpConn (tests construct these directly) still honours a deadline
+// armed while a read is already parked.
+func (u *udpConn) deadlineSignal() chan struct{} {
+	u.deadlineOnce.Do(func() {
+		if u.deadlineChanged == nil {
+			u.deadlineChanged = make(chan struct{}, 1)
+		}
+	})
+	return u.deadlineChanged
 }
 
 var _ netproxy.PacketReceiver = (*udpConn)(nil)
@@ -99,6 +121,12 @@ func (u *udpConn) TransportDone() <-chan struct{} {
 // on it — instead of aborting only one blocked write. A merely-full datagram
 // queue is congestion, so deadline-arming callers (e.g. dae's UdpEndpoint)
 // must skip arming here and absorb the backpressure as dropped datagrams.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior: a read
+// deadline fails one read and leaves the session alive.
+func (u *udpConn) ReadDeadlineClosesSession() bool {
+	return false
+}
+
 func (u *udpConn) WriteDeadlineClosesSession() bool {
 	return true
 }
@@ -113,8 +141,19 @@ func (u *udpConn) Write(b []byte) (n int, err error) {
 }
 
 func (u *udpConn) ReadFrom(p []byte) (n int, addr netip.AddrPort, err error) {
+	wake := u.deadlineSignal()
 	for {
-		msg := <-u.ReceiveCh
+		timer, timeout := u.readTimeout()
+		var msg *protocol.UDPMessage
+		select {
+		case msg = <-u.ReceiveCh:
+			stopReadTimer(timer)
+		case <-wake:
+			stopReadTimer(timer)
+			continue
+		case <-timeout:
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+		}
 		if msg == nil {
 			// Closed
 			return 0, netip.AddrPort{}, io.EOF
@@ -371,7 +410,59 @@ func (u *udpConn) stopDeadlineTimer() {
 	}
 }
 
+// SetDeadline arms both directions independently; see SetReadDeadline and
+// SetWriteDeadline for the two contracts.
 func (u *udpConn) SetDeadline(t time.Time) error {
+	if err := u.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return u.SetWriteDeadline(t)
+}
+
+// SetReadDeadline arms the read deadline. It is non-destructive: expiry fails
+// the pending ReadFrom with os.ErrDeadlineExceeded and leaves the session, its
+// defragger and its queued datagrams intact. A caller bounding one read (an idle
+// probe, a DNS-over-HY2 query) must not lose every flow multiplexed on the
+// session.
+//
+// Arming it while a read is already parked wakes that read so it re-evaluates
+// immediately, rather than only at the next inbound datagram.
+func (u *udpConn) SetReadDeadline(t time.Time) error {
+	var nano int64
+	if !t.IsZero() {
+		nano = t.UnixNano()
+	}
+	u.readDeadline.Store(nano)
+	wake := u.deadlineSignal()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// readTimeout arms a timer for the current read deadline. timeout is nil when no
+// deadline is set, so a select on it blocks on the queue alone.
+func (u *udpConn) readTimeout() (*time.Timer, <-chan time.Time) {
+	nano := u.readDeadline.Load()
+	if nano == 0 {
+		return nil, nil
+	}
+	timer := time.NewTimer(time.Until(time.Unix(0, nano)))
+	return timer, timer.C
+}
+
+func stopReadTimer(timer *time.Timer) {
+	if timer != nil {
+		timer.Stop()
+	}
+}
+
+// SetWriteDeadline arms the session-wide write deadline. Expiry closes the whole
+// udpConn, a declared variant (WriteDeadlineClosesSession reports true): a send
+// path that cannot resume mid-datagram ends the session rather than leaving a
+// half-written message on the wire.
+func (u *udpConn) SetWriteDeadline(t time.Time) error {
 	u.muTimer.Lock()
 	defer u.muTimer.Unlock()
 	if u.timer != nil {
@@ -398,16 +489,6 @@ func (u *udpConn) SetDeadline(t time.Time) error {
 	})
 	u.timer = timer
 	return nil
-}
-
-func (u *udpConn) SetReadDeadline(t time.Time) error {
-	// FIXME: Single direction.
-	return u.SetDeadline(t)
-}
-
-func (u *udpConn) SetWriteDeadline(t time.Time) error {
-	// FIXME: Single direction.
-	return u.SetDeadline(t)
 }
 
 type udpSessionManager struct {
@@ -622,12 +703,13 @@ func (m *udpSessionManager) NewUDP(addr string) (netproxy.Conn, error) {
 	}
 
 	conn := &udpConn{
-		ID:            id,
-		D:             &frag.Defragger{},
-		ReceiveCh:     make(chan *protocol.UDPMessage, udpMessageChanSize),
-		SendBuf:       pool.Get(protocol.MaxUDPSize),
-		SendFunc:      m.io.SendMessage,
-		transportDone: m.done,
+		ID:              id,
+		D:               &frag.Defragger{},
+		ReceiveCh:       make(chan *protocol.UDPMessage, udpMessageChanSize),
+		deadlineChanged: make(chan struct{}, 1),
+		SendBuf:         pool.Get(protocol.MaxUDPSize),
+		SendFunc:        m.io.SendMessage,
+		transportDone:   m.done,
 
 		writeMu:           sync.Mutex{},
 		muTimer:           sync.Mutex{},

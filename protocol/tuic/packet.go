@@ -55,6 +55,12 @@ type Packets struct {
 	// receiver swap + queued-prefix drain in registerPacketHandler, so a
 	// packet pushed after the swap cannot overtake the drained prefix (FIFO).
 	deliverMu sync.Mutex
+
+	// popDeadline/popTimer make PopFrontBlock deadline-aware without changing
+	// what wakes it: popTimer Broadcasts the same cond a PushBack does, so the
+	// wait predicate stays under p.mu. Expiry never closes the queue.
+	popDeadline time.Time
+	popTimer    *time.Timer
 }
 
 // DroppedPackets reports how many packets this association discarded without
@@ -191,26 +197,59 @@ drainLoop:
 // reader's check (a lost wakeup). The predicate is evaluated under p.mu, the
 // same lock PushBack Signals and Close Broadcasts under.
 func (p *Packets) PopFrontBlock() (packet *Packet, closed bool) {
+	packet, closed, _ = p.PopFrontBlockTimeout()
+	return packet, closed
+}
+
+// PopFrontBlockTimeout blocks until a packet is queued, the queue is closed, or
+// the deadline armed by SetPopDeadline expires. A timed-out pop leaves the queue
+// and its caller's association intact; only the wait ends.
+func (p *Packets) PopFrontBlockTimeout() (packet *Packet, closed bool, timedOut bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
 		if p.closed.Load() {
-			return nil, true
+			return nil, true, false
 		}
 		if p.ch != nil {
 			select {
 			case packet := <-p.ch:
-				return packet, false
+				return packet, false, false
 			default:
 			}
+		}
+		if !p.popDeadline.IsZero() && !time.Now().Before(p.popDeadline) {
+			return nil, false, true
 		}
 		if p.cond == nil {
 			// Only reachable for a zero-value Packets (not produced by
 			// NewPackets, but constructed by tests); report closed rather
 			// than spinning.
-			return nil, true
+			return nil, true, false
 		}
 		p.cond.Wait()
+	}
+}
+
+// SetPopDeadline arms the deadline PopFrontBlockTimeout observes. A zero time
+// clears it. Expiry wakes parked poppers so they re-evaluate; it does not close
+// the queue.
+func (p *Packets) SetPopDeadline(t time.Time) {
+	p.mu.Lock()
+	previous := p.popTimer
+	p.popTimer = nil
+	p.popDeadline = t
+	cond := p.cond
+	if !t.IsZero() && cond != nil {
+		p.popTimer = time.AfterFunc(time.Until(t), cond.Broadcast)
+	}
+	p.mu.Unlock()
+	if previous != nil {
+		previous.Stop()
+	}
+	if !t.IsZero() && cond != nil {
+		// Wake a popper that parked before the deadline was armed.
+		cond.Broadcast()
 	}
 }
 
@@ -564,7 +603,35 @@ func (q *quicStreamPacketConn) maybeCleanupDeFraggers(nowNano int64) {
 	})
 }
 
+// SetDeadline arms both directions independently; see SetReadDeadline for the
+// read contract and SetWriteDeadline for the write one.
 func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
+	if err := q.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return q.SetWriteDeadline(t)
+}
+
+// SetReadDeadline arms the association's read deadline. It is deliberately
+// non-destructive: expiry fails the pending ReadFrom with
+// os.ErrDeadlineExceeded and leaves the association, its defraggers and its
+// queued datagrams intact. A caller bounding one read (a DNS-over-TUIC query, an
+// idle probe) must not lose every flow multiplexed on the association.
+func (q *quicStreamPacketConn) SetReadDeadline(t time.Time) error {
+	q.mu.Lock()
+	incomingPackets := q.incomingPackets
+	q.mu.Unlock()
+	if incomingPackets != nil {
+		incomingPackets.SetPopDeadline(t)
+	}
+	return nil
+}
+
+// SetWriteDeadline arms the association-wide write deadline. Expiry closes the
+// association, a declared variant (WriteDeadlineClosesSession reports true): the
+// send path cannot resume mid-datagram, so the association ends rather than
+// leaving a half-written message on the wire.
+func (q *quicStreamPacketConn) SetWriteDeadline(t time.Time) error {
 	q.muTimer.Lock()
 	defer q.muTimer.Unlock()
 	// Always re-arm with a fresh timer instead of Reset: Reset cannot
@@ -583,8 +650,8 @@ func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
 	timer = time.AfterFunc(time.Until(t), func() {
 		q.muTimer.Lock()
 		// Only act when this timer is still the armed deadline: a fired
-		// callback racing a newer SetDeadline must not tear down an
-		// association whose deadline was just pushed out.
+		// callback racing a newer call must not tear down an association
+		// whose deadline was just pushed out.
 		if q.deadlineTimer != timer {
 			q.muTimer.Unlock()
 			return
@@ -596,16 +663,6 @@ func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
 	})
 	q.deadlineTimer = timer
 	return nil
-}
-
-func (q *quicStreamPacketConn) SetReadDeadline(t time.Time) error {
-	// FIXME: Single direction.
-	return q.SetDeadline(t)
-}
-
-func (q *quicStreamPacketConn) SetWriteDeadline(t time.Time) error {
-	// FIXME: Single direction.
-	return q.SetDeadline(t)
 }
 
 func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr netip.AddrPort, err error) {
@@ -621,7 +678,10 @@ func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr netip.AddrPort, e
 	}
 
 	for {
-		packet, closed := incomingPackets.PopFrontBlock()
+		packet, closed, timedOut := incomingPackets.PopFrontBlockTimeout()
+		if timedOut {
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+		}
 		if closed {
 			if q.deadlineExceeded.Load() {
 				err = os.ErrDeadlineExceeded
@@ -911,6 +971,12 @@ func (q *quicStreamPacketConn) TransportDone() <-chan struct{} {
 // WriteDeadlineClosesSession reports that a fired write deadline ends the
 // whole UDP session: SetDeadline tears down this association on expiry, so
 // deadline callers must treat it as session-fatal, not a per-write failure.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior: a read
+// deadline fails one read and leaves the association alive.
+func (q *quicStreamPacketConn) ReadDeadlineClosesSession() bool {
+	return false
+}
+
 func (q *quicStreamPacketConn) WriteDeadlineClosesSession() bool {
 	return true
 }
