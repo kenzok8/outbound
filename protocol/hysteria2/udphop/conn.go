@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"io"
+
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/olicesx/quic-go"
 	"golang.org/x/net/ipv4"
@@ -74,6 +76,10 @@ type udpHopPacketConn struct {
 	closed    bool
 
 	bufPool *hopBufPool
+
+	// recvRetryBackoff is how long recvLoopSingle waits after a transient
+	// read error on a live conn. Zero means the default; tests shorten it.
+	recvRetryBackoff time.Duration
 
 	// readDeadlineNano is the caller-armed read deadline (unix nanoseconds,
 	// 0 = none); deadlineChanged wakes a blocked ReadFrom/ReadBatch so it can
@@ -318,6 +324,15 @@ func (u *udpHopPacketConn) recvLoopBatch(conn net.PacketConn, pconn *ipv4.Packet
 	}
 }
 
+// isConsumedDatagramDrop reports whether err is the underlay's typed notice
+// that it consumed a datagram the caller's buffer could not hold. Only the
+// typed form counts: a bare io.ErrShortBuffer carries no promise that the
+// datagram was consumed, and reading on could spin on it.
+func isConsumedDatagramDrop(err error) bool {
+	var dropped *netproxy.ErrDatagramDropped
+	return errors.As(err, &dropped) && errors.Is(dropped.Cause, io.ErrShortBuffer)
+}
+
 // recvLoopSingle is the fallback per-packet reader used when the underlying
 // transport does not expose a raw socket fd (e.g. proxied UDP relays).
 func (u *udpHopPacketConn) recvLoopSingle(conn net.PacketConn) {
@@ -330,11 +345,23 @@ func (u *udpHopPacketConn) recvLoopSingle(conn net.PacketConn) {
 				continue
 			}
 			if u.connStillLive(conn) {
+				if isConsumedDatagramDrop(err) {
+					// The underlay consumed a datagram larger than its buffer
+					// and reported it as the typed drop. There is nothing to
+					// wait for, and a backoff here would let anyone who can
+					// send to this socket stall the transport with oversized
+					// datagrams.
+					continue
+				}
 				// Transient error on a conn we still own: retry instead of
 				// terminating the only receive loop for this transport.
+				backoff := u.recvRetryBackoff
+				if backoff <= 0 {
+					backoff = 100 * time.Millisecond
+				}
 				select {
 				case <-u.closeChan:
-				case <-time.After(100 * time.Millisecond):
+				case <-time.After(backoff):
 				}
 				continue
 			}
@@ -450,7 +477,8 @@ func (u *udpHopPacketConn) context() context.Context {
 // fatal to the whole transport (its listen loop closes on error), so an
 // oversized datagram is cut to len(b) instead of being reported as
 // netproxy.DatagramDropped: the typed drop is the contract of the
-// proxy-level packet conns dae polls, not of this underlay.
+// proxy-level packet conns dae polls, not of this underlay. The same holds
+// for what the receive loops accept from such a conn: see recvLoopSingle.
 func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	for {
 		timer, timeout := u.readTimeout()

@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/daeuniverse/outbound/netproxy"
@@ -55,9 +57,12 @@ func newRawReadState(c *directPacketConn) *rawReadState {
 // recvfromTrunc mirrors x/sys unix.Recvfrom with the Linux-only MSG_TRUNC
 // input flag: the kernel copies at most len(p) bytes but returns the real
 // datagram length, so n > len(p) is an exact truncation signal, and the
-// datagram is consumed either way. The caller buffer is kept alive through
-// the uintptr conversion because the unsafe.Pointer is converted inline in
-// the call expression.
+// datagram is consumed either way.
+//
+// The uintptr arguments keep nothing alive by themselves: unix.Syscall6
+// carries no uintptr-keepalive pragma. The buffer stays reachable through
+// st.p, since st is used again once the call returns, and addrlen is a
+// local of the frame, which cannot move while the goroutine is in a syscall.
 func (st *rawReadState) recvfromTrunc(fd int) (n int, errno unix.Errno) {
 	buf := unsafe.Pointer(&st.zero[0])
 	if len(st.p) > 0 {
@@ -110,13 +115,48 @@ func (st *rawReadState) addrPort() netip.AddrPort {
 		pp := (*unix.RawSockaddrInet6)(unsafe.Pointer(&st.sa))
 		addr := netip.AddrFrom16(pp.Addr)
 		if pp.Scope_id != 0 {
-			if ifc, err := net.InterfaceByIndex(int(pp.Scope_id)); err == nil {
-				addr = addr.WithZone(ifc.Name)
-			}
+			addr = addr.WithZone(zoneNames.name(int(pp.Scope_id)))
 		}
 		return netip.AddrPortFrom(addr, be16(&pp.Port))
 	}
 	return netip.AddrPort{}
+}
+
+// zoneNames renders a scope id as the interface name the way
+// ReadFromUDPAddrPort does (net's zoneCache): a link-local peer's zone is
+// part of the address callers compare, and a netlink dump per datagram
+// would cost more than the read itself.
+var zoneNames zoneNameCache
+
+// zoneNameCache caches interface names by index for one minute, as net's
+// zoneCache does.
+type zoneNameCache struct {
+	mu      sync.Mutex
+	fetched time.Time
+	names   map[int]string
+}
+
+// name returns the name of the interface with the given index, or its number
+// when no interface has that index.
+func (z *zoneNameCache) name(index int) string {
+	z.mu.Lock()
+	if z.fetched.IsZero() || time.Since(z.fetched) > time.Minute {
+		ifcs, err := net.Interfaces()
+		if err == nil {
+			names := make(map[int]string, len(ifcs))
+			for _, ifc := range ifcs {
+				names[ifc.Index] = ifc.Name
+			}
+			z.names = names
+			z.fetched = time.Now()
+		}
+	}
+	name := z.names[index]
+	z.mu.Unlock()
+	if name == "" {
+		name = strconv.Itoa(index)
+	}
+	return name
 }
 
 // asReadOpError restores Go's own read error shape ("read udp ...") for the
@@ -146,6 +186,9 @@ func (c *directPacketConn) readFromTruncationAware(p []byte) (int, netip.AddrPor
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.p, st.n, st.err = p, 0, nil
+	// The caller's buffer is reachable from st only for the duration of the
+	// read, so an idle conn does not pin it.
+	defer func() { st.p = nil }()
 	if err := st.raw.Read(st.cb); err != nil {
 		return 0, netip.AddrPort{}, asReadOpError(c, err, "recvfrom")
 	}
