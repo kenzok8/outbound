@@ -25,10 +25,18 @@ import (
 
 const (
 	TCPChunkMaxLen = (1 << (16 - 2)) - 1
-	// Cap matches ss2022/vmess: keep a per-conn write frame for the common
-	// AEAD chunk sizes so steady-state Write does not pool.Get every call.
-	// EncryptedPayloadLen(64KiB) overflows pool's 64KiB bucket; reuse avoids
-	// that cliff without changing chunk semantics.
+	// maxOwnedWriteFrameSize bounds the encode frame a connection keeps for
+	// itself: the first-write path seals headers and handshake records here,
+	// and so does every later write up to this size (interactive traffic,
+	// small requests), with no pool traffic at all.
+	maxOwnedWriteFrameSize = 4 << 10
+	// Frames above that but at most maxReusableWriteFrameSize are borrowed
+	// per write from the large-frame pool, so a connection that once
+	// relayed bulk traffic does not pin a 32-64 KiB frame for the rest of
+	// its life while a busy one still allocates nothing per write. The cap
+	// matches ss2022/vmess; larger frames are allocated per write, as
+	// before, because EncryptedPayloadLen(64KiB) overflows pool's 64KiB
+	// bucket and reuse avoids that cliff without changing chunk semantics.
 	maxReusableWriteFrameSize = 128 << 10
 )
 
@@ -154,14 +162,25 @@ func (c *TCPConn) Close() error {
 	return err
 }
 
+// borrowWriteFrame returns connection-owned scratch for an encode frame of
+// at most maxOwnedWriteFrameSize bytes. Callers must hold writeMutex.
 func (c *TCPConn) borrowWriteFrame(size int) []byte {
-	if size <= maxReusableWriteFrameSize {
-		if cap(c.writeFrame) < size {
-			c.writeFrame = make([]byte, size)
-		}
-		return c.writeFrame[:size]
+	if cap(c.writeFrame) < size {
+		c.writeFrame = make([]byte, size)
 	}
-	return make([]byte, size)
+	return c.writeFrame[:size]
+}
+
+// borrowEncodeFrame returns writable memory for an encode frame of size
+// bytes: the connection's own scratch while size fits it, otherwise a
+// frame borrowed from the large-frame pool, which the caller must Put once
+// the frame has been written.
+func (c *TCPConn) borrowEncodeFrame(size int) ([]byte, *pool.LargeFrame) {
+	if size <= maxOwnedWriteFrameSize {
+		return c.borrowWriteFrame(size), nil
+	}
+	borrowed := pool.GetLargeFrame(size)
+	return borrowed.Bytes(), borrowed
 }
 
 func (c *TCPConn) Read(b []byte) (n int, err error) {
@@ -352,8 +371,12 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		}
 		defer pool.Put(toPack)
 	}
+	var borrowed *pool.LargeFrame
 	if buf == nil {
-		buf = c.borrowWriteFrame(EncryptedPayloadLen(len(b), c.cipherConf.TagLen))
+		buf, borrowed = c.borrowEncodeFrame(EncryptedPayloadLen(len(b), c.cipherConf.TagLen))
+		if borrowed != nil {
+			defer borrowed.Put()
+		}
 		toPack = b
 	} else {
 		defer pool.Put(buf)
