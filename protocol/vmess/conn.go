@@ -702,12 +702,29 @@ func (c *Conn) EncryptRespHeaderFromPool(header []byte) (b []byte, err error) {
 	return buf, nil
 }
 
-// ReadBuffered reports immediately-readable plaintext bytes by delegating
-// to the wrapped conn (the bufio layer owns the userspace queue for TLS
-// transports). It backs write-batching copy loops that must not issue
-// speculative reads or arm deadlines on record-framed streams.
+// ReadBuffered reports immediately-readable plaintext bytes: the decrypted
+// remainder of the chunk a partial Read left in this conn, plus whatever the
+// wrapped conn already holds (the bufio layer owns the userspace queue for
+// TLS transports). It backs write-batching copy loops that must not issue
+// speculative reads or arm deadlines on record-framed streams; reporting
+// only the wrapped conn's share made a slow reader with a full chunk
+// pending look idle, so the relay stopped batching exactly when the next
+// Read was guaranteed to complete immediately.
+//
+// leftToRead is guarded by readMutex, which Read holds for its whole
+// duration, so the remainder is probed with TryLock. A Read in flight has
+// already drained the previous remainder (Read only blocks in the underlay
+// once it is empty), so zero is the exact own-layer count while the lock is
+// taken, and the probe never waits behind a Read parked in the underlay.
+// This mirrors BufferedReaderConn.ReadBuffered, which also reports zero
+// while a read is in flight.
 func (c *Conn) ReadBuffered() int {
-	return netproxy.ReadBuffered(c.Conn)
+	own := 0
+	if c.readMutex.TryLock() {
+		own = len(c.leftToRead) - c.indexToRead
+		c.readMutex.Unlock()
+	}
+	return own + netproxy.ReadBuffered(c.Conn)
 }
 
 // UnderlyingConn peels to the wrapped conn so unwrap walks reach the

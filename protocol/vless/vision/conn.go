@@ -100,6 +100,45 @@ func (vc *Conn) Read(b []byte) (int, error) {
 	return vc.read(b)
 }
 
+// ReadBuffered reports immediately-readable plaintext bytes. Two sources
+// count:
+//
+//   - the bytes this conn still holds from the outer TLS conn's record
+//     buffers after a commandPaddingDirect handoff (input and rawInput are
+//     drained by Read before it goes direct, and a small Read leaves the
+//     rest of them pending here);
+//   - whatever the conn currently being read through already holds: the
+//     VLESS overlay (and the bufio layer under it) before the handoff, the
+//     raw underlay once reads go direct.
+//
+// It backs write-batching copy loops that must not issue speculative reads
+// or arm deadlines on record-framed streams. Without it the generic
+// netproxy.ReadBuffered walk stops at this type (PacketConn embeds it) and
+// reports zero for every Vision stream.
+//
+// The handoff state is guarded by muRead, which Read holds for its whole
+// duration, so it is probed with TryLock; a Read parked in the underlay
+// must never be waited on by an observational probe. While the lock is
+// taken the own-layer count is reported as zero, like
+// BufferedReaderConn.ReadBuffered does for a read in flight.
+func (vc *Conn) ReadBuffered() int {
+	own := 0
+	src := vc.overlayConn
+	if vc.muRead.TryLock() {
+		if vc.input != nil {
+			own += vc.input.Len()
+		}
+		if vc.rawInput != nil {
+			own += vc.rawInput.Len()
+		}
+		if vc.reader != nil && vc.reader.directRead {
+			src = vc.Conn
+		}
+		vc.muRead.Unlock()
+	}
+	return own + netproxy.ReadBuffered(src)
+}
+
 func (vc *Conn) Close() error {
 	if vc.handshakeTimer != nil {
 		vc.handshakeTimer.Stop()

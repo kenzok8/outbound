@@ -100,6 +100,18 @@ func (c *TcpConn) Read(b []byte) (n int, err error) {
 	return n, nil
 }
 
+// ReadBuffered reports immediately-readable plaintext bytes by delegating
+// to the wrapped conn. This layer decrypts in place into the caller's
+// buffer and keeps nothing between Reads, but the dialer installs a
+// BufferedReaderConn beneath it and the embedded netproxy.Conn promotes no
+// optional methods, so without this forward the netproxy.ReadBuffered walk
+// stops here and reports zero while the bufio layer holds a full buffer. It
+// backs write-batching copy loops that must not issue speculative reads or
+// arm deadlines on record-framed streams.
+func (c *TcpConn) ReadBuffered() int {
+	return netproxy.ReadBuffered(c.Conn)
+}
+
 func (c *TcpConn) Write(b []byte) (n int, err error) {
 	c.writeMutex.Lock()
 	defer c.writeMutex.Unlock()
