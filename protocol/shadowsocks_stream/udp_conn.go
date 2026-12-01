@@ -2,6 +2,7 @@ package shadowsocks_stream
 
 import (
 	"fmt"
+	"io"
 	"net/netip"
 
 	"github.com/daeuniverse/outbound/ciphers"
@@ -10,6 +11,9 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/infra/socks"
 )
+
+// maxUDPWireSize covers the full 16-bit length used by UDP underlays.
+const maxUDPWireSize = 1<<16 - 1
 
 // UdpConn the struct that override the netproxy.Conn methods
 type UdpConn struct {
@@ -103,19 +107,36 @@ func (c *UdpConn) Cipher() *ciphers.StreamCipher {
 }
 
 func (c *UdpConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) {
-	n, _, err = c.PacketConn.ReadFrom(b)
+	// Receive the whole datagram before decrypting. The underlay may silently
+	// truncate an oversized reply to len(b), and a stream cipher carries no
+	// tag that would reveal the cut, so decrypting a short read in place would
+	// hand the caller a short payload as success.
+	if len(b) >= maxUDPWireSize {
+		return c.readFromStaged(b, b)
+	}
+	wire := pool.Get(maxUDPWireSize)
+	defer pool.Put(wire)
+	return c.readFromStaged(b, wire)
+}
+
+// readFromStaged receives the whole datagram into wire, decrypts it, and
+// copies the payload into b when it fits.
+func (c *UdpConn) readFromStaged(b, wire []byte) (n int, from netip.AddrPort, err error) {
+	n, _, err = c.PacketConn.ReadFrom(wire)
 	if err != nil {
 		return n, netip.AddrPort{}, err
 	}
 
-	payload, from, err := c.decryptAndSplitUdp(b[:n])
+	payload, from, err := c.decryptAndSplitUdp(wire[:n])
 	if err != nil {
 		return 0, netip.AddrPort{}, err
 	}
+	if len(payload) > len(b) {
+		// The datagram was consumed; the next ReadFrom sees the next one.
+		return 0, from, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
 
-	n = copy(b, payload)
-
-	return n, from, nil
+	return copy(b, payload), from, nil
 }
 
 // sealToPool seals one datagram (IV + socks address + payload, stream-cipher
@@ -263,8 +284,21 @@ func (c *UdpConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *UdpConn) ReadTransport(b []byte) (n int, err error) {
+	// See ReadFrom: receive the whole datagram so an oversized reply is
+	// reported as a typed drop instead of being cut to len(b) before the
+	// unauthenticated stream-cipher decrypt.
+	if len(b) >= maxUDPWireSize {
+		return c.readTransportStaged(b, b)
+	}
+	wire := pool.Get(maxUDPWireSize)
+	defer pool.Put(wire)
+	return c.readTransportStaged(b, wire)
+}
 
-	n, _, err = c.PacketConn.ReadFrom(b)
+// readTransportStaged receives the whole datagram into wire, decrypts it,
+// and copies the plaintext into b when it fits.
+func (c *UdpConn) readTransportStaged(b, wire []byte) (n int, err error) {
+	n, _, err = c.PacketConn.ReadFrom(wire)
 	if err != nil {
 		return n, err
 	}
@@ -272,16 +306,18 @@ func (c *UdpConn) ReadTransport(b []byte) (n int, err error) {
 	if n < c.cipher.InfoIVLen() {
 		return 0, fmt.Errorf("packet too short")
 	}
-	dec, err := c.cipher.NewDecryptor(b[:c.cipher.InfoIVLen()])
+	dec, err := c.cipher.NewDecryptor(wire[:c.cipher.InfoIVLen()])
 	if err != nil {
 		return 0, err
 	}
-	data := b[c.cipher.InfoIVLen():n]
+	data := wire[c.cipher.InfoIVLen():n]
 	dec.XORKeyStream(data, data)
 
-	n = copy(b, data)
+	if len(data) > len(b) {
+		return 0, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
 
-	return n, err
+	return copy(b, data), nil
 }
 
 type UdpTransportConn struct {

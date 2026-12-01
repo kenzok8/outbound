@@ -91,6 +91,9 @@ func (pc *PktConn) mapReceivedPacket(packet *netproxy.ReceivedPacket) (*netproxy
 
 var parseSocksAddr = socks.ParseAddr
 
+// maxUDPWireSize covers the full 16-bit length used by UDP underlays.
+const maxUDPWireSize = 1<<16 - 1
+
 // NewPktConn returns a PktConn, the writeAddr must be *net.UDPAddr or *net.UnixAddr.
 func NewPktConn(c netproxy.PacketConn, proxyAddr string, targetAddr string, ctrlConn netproxy.Conn) *PktConn {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -135,7 +138,23 @@ func (pc *PktConn) ReadFrom(b []byte) (int, netip.AddrPort, error) {
 }
 
 func (pc *PktConn) readFrom(b []byte) (int, netip.AddrPort, netip.AddrPort, error) {
-	n, raddr, err := pc.PacketConn.ReadFrom(b)
+	// Receive the whole datagram before parsing. The underlay may silently
+	// truncate an oversized reply to len(b) (a kernel recvfrom or a transport
+	// queue copy does not report the cut), and a cut SOCKS UDP header still
+	// parses, so handing b straight through would deliver a short payload as
+	// success.
+	if len(b) >= maxUDPWireSize {
+		return pc.readFromStaged(b, b)
+	}
+	wire := pool.Get(maxUDPWireSize)
+	defer pool.Put(wire)
+	return pc.readFromStaged(b, wire)
+}
+
+// readFromStaged receives the whole datagram into wire, parses it, and
+// copies the payload into b when it fits.
+func (pc *PktConn) readFromStaged(b, wire []byte) (int, netip.AddrPort, netip.AddrPort, error) {
+	n, raddr, err := pc.PacketConn.ReadFrom(wire)
 	if err != nil {
 		return n, raddr, netip.AddrPort{}, err
 	}
@@ -146,12 +165,15 @@ func (pc *PktConn) readFrom(b []byte) (int, netip.AddrPort, netip.AddrPort, erro
 	// +----+------+------+----------+----------+----------+
 	// | 2  |  1   |  1   | Variable |    2     | Variable |
 	// +----+------+------+----------+----------+----------+
-	payload, target, err := parseSocksUdpPayload(b[:n])
+	payload, target, err := parseSocksUdpPayload(wire[:n])
 	if err != nil {
 		return n, raddr, netip.AddrPort{}, err
 	}
-	n = copy(b, payload)
-	return n, raddr, target, nil
+	if len(payload) > len(b) {
+		// The datagram was consumed; the next ReadFrom sees the next one.
+		return 0, raddr, target, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	return copy(b, payload), raddr, target, nil
 }
 
 // WriteTo overrides the original function from transport.PacketConn.

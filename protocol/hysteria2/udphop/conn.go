@@ -444,6 +444,13 @@ func (u *udpHopPacketConn) context() context.Context {
 	return u.ctx
 }
 
+// ReadFrom hands one already-received datagram to the caller, copying it
+// into b. It is a QUIC underlay read only by quic-go, which supplies
+// protocol.MaxPacketBufferSize (1452 bytes) and treats any read error as
+// fatal to the whole transport (its listen loop closes on error), so an
+// oversized datagram is cut to len(b) instead of being reported as
+// netproxy.DatagramDropped: the typed drop is the contract of the
+// proxy-level packet conns dae polls, not of this underlay.
 func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	for {
 		timer, timeout := u.readTimeout()

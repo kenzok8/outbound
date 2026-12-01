@@ -14,9 +14,13 @@ import (
 	"github.com/daeuniverse/outbound/ciphers"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
+	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/shadowsocks"
 	"github.com/olicesx/quic-go"
 )
+
+// maxUDPWireSize covers the full 16-bit length used by UDP underlays.
+const maxUDPWireSize = 1<<16 - 1
 
 type TransportPacketConn struct {
 	*quic.Transport
@@ -28,7 +32,6 @@ type TransportPacketConn struct {
 	writeBuf    []byte
 	writeSubKey [32]byte
 	readMu      sync.Mutex
-	readBuf     []byte
 	readSubKey  [32]byte
 
 	lifeOnce   sync.Once
@@ -176,16 +179,6 @@ func (c *TransportPacketConn) borrowWriteBuffer(size int) []byte {
 	return make([]byte, size)
 }
 
-func (c *TransportPacketConn) borrowReadBuffer(size int) []byte {
-	if size <= maxReusablePacketWriteBufferSize {
-		if cap(c.readBuf) < size {
-			c.readBuf = make([]byte, size)
-		}
-		return c.readBuf[:size]
-	}
-	return make([]byte, size)
-}
-
 func (c *TransportPacketConn) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -238,7 +231,14 @@ func (c *TransportPacketConn) ReadFrom(p []byte) (n int, addrPort netip.AddrPort
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	buf := c.borrowReadBuffer(len(p) + CipherConf.SaltLen + CipherConf.TagLen)
+	// Receive the whole queued datagram before the AEAD open. A wire buffer
+	// sized to len(p)+overhead let the queue copy cut a larger datagram down to
+	// that size, and the cut ciphertext then failed authentication as a bare
+	// error instead of reporting a short caller buffer as the typed drop. The
+	// buffer is pooled per call rather than kept on the conn: a full-size one
+	// would pin 64 KiB per session.
+	buf := pool.Get(maxUDPWireSize)
+	defer pool.Put(buf)
 	ctx, cancel, gen := c.startReadContext()
 	n, _, err = c.ReadNonQUICPacket(ctx, buf)
 	cause := c.finishReadContext(ctx, cancel, gen)
@@ -251,8 +251,11 @@ func (c *TransportPacketConn) ReadFrom(p []byte) (n int, addrPort netip.AddrPort
 		}
 		return 0, netip.AddrPort{}, err
 	}
+	// Open in place after the salt, aliasing the ciphertext exactly like the
+	// shadowsocks polling path does.
+	saltLen := c.key.CipherConf.SaltLen
 	n, err = shadowsocks.DecryptUDPWithScratch(
-		p,
+		buf[saltLen:],
 		c.key,
 		buf[:n],
 		ciphers.JuicityReusedInfo,
@@ -261,7 +264,11 @@ func (c *TransportPacketConn) ReadFrom(p []byte) (n int, addrPort netip.AddrPort
 	if err != nil {
 		return 0, netip.AddrPort{}, err
 	}
-	return n, c.tgt, nil
+	plain := buf[saltLen : saltLen+n]
+	if len(plain) > len(p) {
+		return 0, c.tgt, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	return copy(p, plain), c.tgt, nil
 }
 
 func (c *TransportPacketConn) WriteTo(p []byte, addr string) (n int, err error) {
@@ -307,7 +314,6 @@ func (c *TransportPacketConn) Close() error {
 		clear(c.writeSubKey[:])
 		c.writeMu.Unlock()
 		c.readMu.Lock()
-		c.readBuf = nil
 		clear(c.readSubKey[:])
 		c.readMu.Unlock()
 		c.closeErr = err

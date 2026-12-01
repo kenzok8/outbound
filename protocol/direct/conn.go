@@ -34,6 +34,10 @@ type directPacketConn struct {
 	resolver      *net.Resolver
 	batchOnce     sync.Once
 	batchWriter   packetBatchWriter
+
+	// directReadState carries the truncation-aware polling read state (Linux
+	// only; an empty struct elsewhere).
+	directReadState
 }
 
 // writeTgtCacheCapacity bounds the resolved-target cache on one FullCone
@@ -60,8 +64,11 @@ func (c *directPacketConn) stopPacketReceiver() {
 	}
 }
 
+// ReadFrom receives one datagram. One that does not fit in p is consumed and
+// reported as netproxy.DatagramDropped(io.ErrShortBuffer) instead of being
+// silently truncated: Go's plain read hides MSG_TRUNC.
 func (c *directPacketConn) ReadFrom(p []byte) (int, netip.AddrPort, error) {
-	return c.ReadFromUDPAddrPort(p)
+	return c.readFromTruncationAware(p)
 }
 
 func (c *directPacketConn) WriteTo(b []byte, addr string) (int, error) {
@@ -282,10 +289,7 @@ func (c *directPacketConn) Write(b []byte) (int, error) {
 }
 
 func (c *directPacketConn) Read(b []byte) (int, error) {
-	if !c.FullCone {
-		return c.UDPConn.Read(b)
-	}
-	n, _, err := c.UDPConn.ReadFrom(b)
+	n, _, err := c.readFromTruncationAware(b)
 	return n, err
 }
 

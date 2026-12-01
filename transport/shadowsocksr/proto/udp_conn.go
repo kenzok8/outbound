@@ -2,6 +2,7 @@ package proto
 
 import (
 	"fmt"
+	"io"
 	"net/netip"
 	"sync"
 
@@ -91,10 +92,14 @@ func (c *PacketConn) ReadFrom(b []byte) (n int, from netip.AddrPort, err error) 
 		}
 	}
 
-	//if len(b) < len(decoded.Bytes())-len(addr) {
-	//	return 0, netip.AddrPort{}, fmt.Errorf("buffer is not enough to read")
-	//}
-	n = copy(b, decoded.Bytes()[len(addr):])
+	// The underlay's Read already reports a short caller buffer as the typed
+	// datagram drop, and every decoder emits at most its input length, so this
+	// is a local guard: the final copy must never hand back a cut payload.
+	payload := decoded.Bytes()[len(addr):]
+	if len(payload) > len(b) {
+		return 0, from, netproxy.DatagramDropped(io.ErrShortBuffer)
+	}
+	n = copy(b, payload)
 	return n, from, nil
 }
 
