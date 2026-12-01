@@ -25,10 +25,18 @@ import (
 
 const (
 	TCPChunkMaxLen = (1 << (16 - 2)) - 1
-	// Cap matches ss2022/vmess: keep a per-conn write frame for the common
-	// AEAD chunk sizes so steady-state Write does not pool.Get every call.
-	// EncryptedPayloadLen(64KiB) overflows pool's 64KiB bucket; reuse avoids
-	// that cliff without changing chunk semantics.
+	// maxOwnedWriteFrameSize bounds the encode frame a connection keeps for
+	// itself: the first-write path seals headers and handshake records here,
+	// and so does every later write up to this size (interactive traffic,
+	// small requests), with no pool traffic at all.
+	maxOwnedWriteFrameSize = 4 << 10
+	// Frames above that but at most maxReusableWriteFrameSize are borrowed
+	// per write from the large-frame pool, so a connection that once
+	// relayed bulk traffic does not pin a 32-64 KiB frame for the rest of
+	// its life while a busy one still allocates nothing per write. The cap
+	// matches ss2022/vmess; larger frames are allocated per write, as
+	// before, because EncryptedPayloadLen(64KiB) overflows pool's 64KiB
+	// bucket and reuse avoids that cliff without changing chunk semantics.
 	maxReusableWriteFrameSize = 128 << 10
 )
 
@@ -154,14 +162,25 @@ func (c *TCPConn) Close() error {
 	return err
 }
 
+// borrowWriteFrame returns connection-owned scratch for an encode frame of
+// at most maxOwnedWriteFrameSize bytes. Callers must hold writeMutex.
 func (c *TCPConn) borrowWriteFrame(size int) []byte {
-	if size <= maxReusableWriteFrameSize {
-		if cap(c.writeFrame) < size {
-			c.writeFrame = make([]byte, size)
-		}
-		return c.writeFrame[:size]
+	if cap(c.writeFrame) < size {
+		c.writeFrame = make([]byte, size)
 	}
-	return make([]byte, size)
+	return c.writeFrame[:size]
+}
+
+// borrowEncodeFrame returns writable memory for an encode frame of size
+// bytes: the connection's own scratch while size fits it, otherwise a
+// frame borrowed from the large-frame pool, which the caller must Put once
+// the frame has been written.
+func (c *TCPConn) borrowEncodeFrame(size int) ([]byte, *pool.LargeFrame) {
+	if size <= maxOwnedWriteFrameSize {
+		return c.borrowWriteFrame(size), nil
+	}
+	borrowed := pool.GetLargeFrame(size)
+	return borrowed.Bytes(), borrowed
 }
 
 func (c *TCPConn) Read(b []byte) (n int, err error) {
@@ -217,6 +236,30 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 		c.indexToRead = n
 	}
 	return n, nil
+}
+
+// ReadBuffered reports immediately-readable plaintext bytes: the decrypted
+// payload a partial Read left in this conn, plus whatever the wrapped conn
+// already holds (the bufio layer owns the userspace queue for TLS
+// transports). It backs write-batching copy loops that must not issue
+// speculative reads or arm deadlines on record-framed streams. Without it
+// the generic netproxy.ReadBuffered walk stops at this type and reports
+// zero even with a whole decrypted chunk pending.
+//
+// leftToRead is guarded by readMutex, which Read holds for its whole
+// duration, so the remainder is probed with TryLock. A Read in flight has
+// already drained the previous remainder (Read only blocks in the underlay
+// once it is empty), so zero is the exact own-layer count while the lock is
+// taken, and the probe never waits behind a Read parked in the underlay.
+// This mirrors BufferedReaderConn.ReadBuffered, which also reports zero
+// while a read is in flight.
+func (c *TCPConn) ReadBuffered() int {
+	own := 0
+	if c.readMutex.TryLock() {
+		own = len(c.leftToRead) - c.indexToRead
+		c.readMutex.Unlock()
+	}
+	return own + netproxy.ReadBuffered(c.Conn)
 }
 
 func (c *TCPConn) borrowReadLengthFrame() []byte {
@@ -328,8 +371,12 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		}
 		defer pool.Put(toPack)
 	}
+	var borrowed *pool.LargeFrame
 	if buf == nil {
-		buf = c.borrowWriteFrame(EncryptedPayloadLen(len(b), c.cipherConf.TagLen))
+		buf, borrowed = c.borrowEncodeFrame(EncryptedPayloadLen(len(b), c.cipherConf.TagLen))
+		if borrowed != nil {
+			defer borrowed.Put()
+		}
 		toPack = b
 	} else {
 		defer pool.Put(buf)

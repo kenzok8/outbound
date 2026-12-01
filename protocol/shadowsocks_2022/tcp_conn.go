@@ -32,6 +32,16 @@ const (
 	MinPaddingLength       = 0
 	MaxPaddingLength       = 900
 
+	// maxOwnedWriteFrameSize bounds the encode frame a connection keeps for
+	// itself: small writes (interactive traffic, small requests) are sealed
+	// here with no pool traffic at all.
+	maxOwnedWriteFrameSize = 4 << 10
+	// Frames above that but at most maxReusableWriteFrameSize are borrowed
+	// per write from the large-frame pool, so a connection that once
+	// relayed bulk traffic does not pin a 32-64 KiB frame for the rest of
+	// its life while a busy one still allocates nothing per write. The cap
+	// matches shadowsocks/vmess; larger frames are allocated per write, as
+	// before.
 	maxReusableWriteFrameSize = 128 << 10
 	tcpHandshakeTimeout       = 30 * time.Second
 )
@@ -264,14 +274,25 @@ func (c *TCPConn) ensureReadCipherBuf(size int) []byte {
 	return c.readCipherBuf[:size]
 }
 
+// borrowWriteFrame returns connection-owned scratch for an encode frame of
+// at most maxOwnedWriteFrameSize bytes. Callers must hold writeMutex.
 func (c *TCPConn) borrowWriteFrame(size int) []byte {
-	if size <= maxReusableWriteFrameSize {
-		if cap(c.writeFrame) < size {
-			c.writeFrame = make([]byte, size)
-		}
-		return c.writeFrame[:size]
+	if cap(c.writeFrame) < size {
+		c.writeFrame = make([]byte, size)
 	}
-	return make([]byte, size)
+	return c.writeFrame[:size]
+}
+
+// borrowEncodeFrame returns writable memory for an encode frame of size
+// bytes: the connection's own scratch while size fits it, otherwise a
+// frame borrowed from the large-frame pool, which the caller must Put once
+// the frame has been written.
+func (c *TCPConn) borrowEncodeFrame(size int) ([]byte, *pool.LargeFrame) {
+	if size <= maxOwnedWriteFrameSize {
+		return c.borrowWriteFrame(size), nil
+	}
+	borrowed := pool.GetLargeFrame(size)
+	return borrowed.Bytes(), borrowed
 }
 
 func (c *TCPConn) writeIdentityHeaderTo(dst []byte, offset int, salt []byte) (int, error) {
@@ -429,6 +450,30 @@ func (c *TCPConn) Read(b []byte) (n int, err error) {
 	return n, nil
 }
 
+// ReadBuffered reports immediately-readable plaintext bytes: the decrypted
+// payload a partial Read left in this conn, plus whatever the wrapped conn
+// already holds (the bufio layer owns the userspace queue for TLS
+// transports). It backs write-batching copy loops that must not issue
+// speculative reads or arm deadlines on record-framed streams. Without it
+// the generic netproxy.ReadBuffered walk stops at this type and reports
+// zero even with a whole decrypted chunk pending.
+//
+// leftToRead is guarded by readMutex, which Read holds for its whole
+// duration, so the remainder is probed with TryLock. A Read in flight has
+// already drained the previous remainder (Read only blocks in the underlay
+// once it is empty), so zero is the exact own-layer count while the lock is
+// taken, and the probe never waits behind a Read parked in the underlay.
+// This mirrors BufferedReaderConn.ReadBuffered, which also reports zero
+// while a read is in flight.
+func (c *TCPConn) ReadBuffered() int {
+	own := 0
+	if c.readMutex.TryLock() {
+		own = len(c.leftToRead) - c.indexToRead
+		c.readMutex.Unlock()
+	}
+	return own + netproxy.ReadBuffered(c.Conn)
+}
+
 func (c *TCPConn) Write(b []byte) (n int, err error) {
 	n = len(b)
 	c.writeMutex.Lock()
@@ -468,7 +513,10 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 			(11 + c.CipherConf().TagLen) +
 			(firstVarHeaderLen + c.CipherConf().TagLen) +
 			encryptedPayloadLen(len(remainingPayload), c.CipherConf().TagLen)
-		frame := c.borrowWriteFrame(totalSize)
+		frame, borrowed := c.borrowEncodeFrame(totalSize)
+		if borrowed != nil {
+			defer borrowed.Put()
+		}
 		offset := 0
 		copy(frame[offset:], salt)
 		offset += len(salt)
@@ -513,7 +561,10 @@ func (c *TCPConn) Write(b []byte) (n int, err error) {
 		return 0, fmt.Errorf("cipher is not initialized")
 	}
 	frameSize := encryptedPayloadLen(len(b), c.CipherConf().TagLen)
-	frame := c.borrowWriteFrame(frameSize)
+	frame, borrowed := c.borrowEncodeFrame(frameSize)
+	if borrowed != nil {
+		defer borrowed.Put()
+	}
 	offset := c.sealPayload(frame, b)
 	if _, err = iout.WriteFull(c.Conn, frame[:offset]); err != nil {
 		c.writeBroken = true

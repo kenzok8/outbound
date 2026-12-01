@@ -28,6 +28,15 @@ const (
 	// ReadFrom now reads into the caller's buffer instead.
 	MaxUDPSize = 1 << 11
 
+	// maxOwnedSealFrameSize bounds the seal scratch a connection keeps for
+	// itself: terminal chunks and small writes are sealed here with no pool
+	// traffic at all.
+	maxOwnedSealFrameSize = 4 << 10
+	// Chunks above that but at most maxReusableSealFrameSize are sealed into
+	// a frame borrowed per chunk from the large-frame pool, so a connection
+	// that once relayed bulk traffic does not pin a 16 KiB frame for the
+	// rest of its life while a busy one still allocates nothing per chunk.
+	// Larger frames (jumbo datagrams) are allocated per write, as before.
 	maxReusableSealFrameSize = 128 << 10
 )
 
@@ -205,27 +214,49 @@ func initChunkCodecs(options byte, iv []byte, nonceSize int) (sizeEncoder ChunkS
 	return
 }
 
+// sealedFrame is one sealed chunk together with the means to release the
+// scratch it was sealed into.
+type sealedFrame struct {
+	data     []byte
+	borrowed *pool.LargeFrame
+}
+
+// release returns borrowed scratch; conn-owned scratch simply stays with
+// the conn for the next chunk.
+func (f sealedFrame) release() {
+	if f.borrowed != nil {
+		f.borrowed.Put()
+	}
+}
+
 // seal packs the b. The overhead is sizeParser.SizeBytes() + auth.Overhead() + paddingSize(no more than maxPadding).
-func (c *Conn) sealFromPool(b []byte) (data []byte) {
+// The frame is valid until release; callers must hold writeMutex.
+func (c *Conn) seal(b []byte) sealedFrame {
 	sizeSize := c.writeChunkSizeParser.SizeBytes()
 	encryptedSize := int32(len(b) + c.writeBodyCipher.Overhead())
 	paddingSize := int32(c.writePaddingGenerator.NextPaddingLen())
 	totalSize := int(sizeSize + encryptedSize + paddingSize)
 
-	if totalSize <= maxReusableSealFrameSize {
+	var frame []byte
+	var borrowed *pool.LargeFrame
+	switch {
+	case totalSize <= maxOwnedSealFrameSize:
 		if cap(c.writeSealFrame) < totalSize {
 			c.writeSealFrame = make([]byte, totalSize)
 		}
-		data = c.writeSealFrame[:totalSize]
-	} else {
-		data = make([]byte, totalSize)
+		frame = c.writeSealFrame[:totalSize]
+	case totalSize <= maxReusableSealFrameSize:
+		borrowed = pool.GetLargeFrame(totalSize)
+		frame = borrowed.Bytes()
+	default:
+		frame = make([]byte, totalSize)
 	}
-	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), data)
+	c.writeChunkSizeParser.Encode(uint16(encryptedSize+paddingSize), frame)
 
-	c.writeBodyCipher.Seal(data[sizeSize:sizeSize], c.writeNonceGenerator(), b, nil)
-	_, _ = fastrand.Read(data[len(data)-int(paddingSize):])
+	c.writeBodyCipher.Seal(frame[sizeSize:sizeSize], c.writeNonceGenerator(), b, nil)
+	_, _ = fastrand.Read(frame[len(frame)-int(paddingSize):])
 	//log.Warn("write: size: %v, padding: %v", encryptedSize+paddingSize, paddingSize)
-	return data
+	return sealedFrame{data: frame, borrowed: borrowed}
 }
 
 func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
@@ -233,16 +264,20 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 	var start = 0
 	if preWrite != nil {
 		start++
-		data := c.sealFromPool(b[n:common.Min(n+payloadSize, len(b))])
-		if _, err = iout.MultiWrite(c.Conn, preWrite, data); err != nil {
-			return 0, err
+		frame := c.seal(b[n:common.Min(n+payloadSize, len(b))])
+		_, werr := iout.MultiWrite(c.Conn, preWrite, frame.data)
+		frame.release()
+		if werr != nil {
+			return 0, werr
 		}
 		n += payloadSize
 	}
 	for i := start; i < numChunks; i++ {
-		data := c.sealFromPool(b[n:common.Min(n+payloadSize, len(b))])
-		if _, err = c.Conn.Write(data); err != nil {
-			return n, err
+		frame := c.seal(b[n:common.Min(n+payloadSize, len(b))])
+		_, werr := c.Conn.Write(frame.data)
+		frame.release()
+		if werr != nil {
+			return n, werr
 		}
 		n += payloadSize
 	}
@@ -253,7 +288,7 @@ func (c *Conn) writeStream(b []byte, preWrite []byte) (n int, err error) {
 }
 
 func (c *Conn) writePacket(b []byte, preWrite []byte) (n int, err error) {
-	// The two-byte chunk length field written in sealFromPool covers
+	// The two-byte chunk length field written in seal covers
 	// len(b) + AEAD overhead + padding. A near-limit datagram (a jumbo one,
 	// or a smaller one whose packetaddr prefix is already counted into b)
 	// would wrap the uint16 and emit a bogus frame length that desyncs the
@@ -269,14 +304,18 @@ func (c *Conn) writePacket(b []byte, preWrite []byte) (n int, err error) {
 		return 0, fmt.Errorf("vmess: udp datagram of %d bytes exceeds the 16-bit chunk length field: %w",
 			len(b), netproxy.DatagramDropped(io.ErrShortBuffer))
 	}
-	data := c.sealFromPool(b)
+	frame := c.seal(b)
 	if preWrite != nil {
-		if _, err = iout.MultiWrite(c.Conn, preWrite, data); err != nil {
-			return 0, err
+		_, werr := iout.MultiWrite(c.Conn, preWrite, frame.data)
+		frame.release()
+		if werr != nil {
+			return 0, werr
 		}
 	} else {
-		if _, err = c.Conn.Write(data); err != nil {
-			return 0, err
+		_, werr := c.Conn.Write(frame.data)
+		frame.release()
+		if werr != nil {
+			return 0, werr
 		}
 	}
 	return len(b), nil
@@ -408,9 +447,10 @@ func (c *Conn) write(b []byte) (n int, err error) {
 	}
 	if len(b) == 0 {
 		c.writeClosed = true
-		data := c.sealFromPool(nil)
-		_, err = c.Conn.Write(data)
-		return 0, err
+		frame := c.seal(nil)
+		_, werr := c.Conn.Write(frame.data)
+		frame.release()
+		return 0, werr
 	}
 	//log.Trace("vmess: write len(b)=%v", len(b))
 	switch c.metadata.Network {
@@ -702,12 +742,29 @@ func (c *Conn) EncryptRespHeaderFromPool(header []byte) (b []byte, err error) {
 	return buf, nil
 }
 
-// ReadBuffered reports immediately-readable plaintext bytes by delegating
-// to the wrapped conn (the bufio layer owns the userspace queue for TLS
-// transports). It backs write-batching copy loops that must not issue
-// speculative reads or arm deadlines on record-framed streams.
+// ReadBuffered reports immediately-readable plaintext bytes: the decrypted
+// remainder of the chunk a partial Read left in this conn, plus whatever the
+// wrapped conn already holds (the bufio layer owns the userspace queue for
+// TLS transports). It backs write-batching copy loops that must not issue
+// speculative reads or arm deadlines on record-framed streams; reporting
+// only the wrapped conn's share made a slow reader with a full chunk
+// pending look idle, so the relay stopped batching exactly when the next
+// Read was guaranteed to complete immediately.
+//
+// leftToRead is guarded by readMutex, which Read holds for its whole
+// duration, so the remainder is probed with TryLock. A Read in flight has
+// already drained the previous remainder (Read only blocks in the underlay
+// once it is empty), so zero is the exact own-layer count while the lock is
+// taken, and the probe never waits behind a Read parked in the underlay.
+// This mirrors BufferedReaderConn.ReadBuffered, which also reports zero
+// while a read is in flight.
 func (c *Conn) ReadBuffered() int {
-	return netproxy.ReadBuffered(c.Conn)
+	own := 0
+	if c.readMutex.TryLock() {
+		own = len(c.leftToRead) - c.indexToRead
+		c.readMutex.Unlock()
+	}
+	return own + netproxy.ReadBuffered(c.Conn)
 }
 
 // UnderlyingConn peels to the wrapped conn so unwrap walks reach the

@@ -219,10 +219,25 @@ func TestSS2022TCPConnCloseReleasesReusableBuffers(t *testing.T) {
 	const connCount = 256
 	baseline := analysisHeapAlloc()
 	conns := make([]*TCPConn, connCount)
+	payload := make([]byte, 64<<10)
+	small := make([]byte, 3<<10)
 	for i := 0; i < connCount; i++ {
 		conn := NewTCPConn(analysisDiscardConn{}, core, sg, addr, nil).(*TCPConn)
 		_ = conn.ensureReadCipherBuf(64 << 10)
-		_ = conn.borrowWriteFrame(96 << 10)
+		// A bulk write borrows its frame and leaves no owned write scratch;
+		// the following small write settles in the connection-owned one.
+		if n, err := conn.Write(payload); err != nil || n != len(payload) {
+			t.Fatalf("bulk write = %d, %v", n, err)
+		}
+		if cap(conn.writeFrame) != 0 {
+			t.Fatalf("bulk write left %d bytes of owned scratch, want none", cap(conn.writeFrame))
+		}
+		if n, err := conn.Write(small); err != nil || n != len(small) {
+			t.Fatalf("small write = %d, %v", n, err)
+		}
+		if cap(conn.writeFrame) == 0 || cap(conn.writeFrame) > maxOwnedWriteFrameSize {
+			t.Fatalf("small write left %d bytes of owned scratch, want (0, %d]", cap(conn.writeFrame), maxOwnedWriteFrameSize)
+		}
 		conns[i] = conn
 	}
 
@@ -236,6 +251,9 @@ func TestSS2022TCPConnCloseReleasesReusableBuffers(t *testing.T) {
 	for _, conn := range conns {
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if conn.writeFrame != nil || conn.readCipherBuf != nil {
+			t.Fatal("Close left a reusable buffer on the connection")
 		}
 	}
 
