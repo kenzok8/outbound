@@ -9,6 +9,7 @@ package obfs
 
 import (
 	"errors"
+	"io"
 	"math"
 	"net"
 	"sync"
@@ -181,6 +182,15 @@ func batchReaderFor(conn oobPacketConn) batchConn {
 // a listening socket or a socket dialed without connecting; the hysteria2
 // dialer wraps the latter in a conn that reports the requested address before
 // a client sees it.
+// isConsumedDatagramDrop reports whether err is the underlay's typed notice
+// that it consumed a datagram the caller's buffer could not hold. Only the
+// typed form counts: a bare io.ErrShortBuffer carries no promise that the
+// datagram was consumed, and reading on could spin on it.
+func isConsumedDatagramDrop(err error) bool {
+	var dropped *netproxy.ErrDatagramDropped
+	return errors.As(err, &dropped) && errors.Is(dropped.Cause, io.ErrShortBuffer)
+}
+
 func oobPeerIsAddressable(conn net.PacketConn) bool {
 	peer, ok := conn.(interface{ RemoteAddr() net.Addr })
 	if !ok {
@@ -195,16 +205,23 @@ func oobPeerIsAddressable(conn net.PacketConn) bool {
 // returns the plaintext length. It is a QUIC underlay read only by quic-go,
 // which supplies protocol.MaxPacketBufferSize (1452 bytes) and treats any
 // read error as fatal to the whole transport (its listen loop closes on
-// error). For that consumer a deobfuscated datagram that does not fit p is
+// error). An oversized datagram must therefore stay an error on neither side
+// of this wrapper. On output, a deobfuscated datagram that does not fit p is
 // dropped without an error (Deobfuscate returns 0 and the loop reads on)
 // rather than reported as netproxy.DatagramDropped: the typed drop is the
 // contract of the proxy-level packet conns dae polls, not of this underlay.
+// On input, the underlay is such a proxy-level conn (the direct dialer's),
+// whose ReadFrom reports a datagram it could not hand out whole as a typed
+// drop; that datagram is already consumed, so the loop reads on.
 func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	for {
 		c.readMutex.Lock()
 		n, addr, err = c.Conn.ReadFrom(c.readBuf)
 		if n <= 0 {
 			c.readMutex.Unlock()
+			if isConsumedDatagramDrop(err) {
+				continue
+			}
 			return n, addr, err
 		}
 		n = c.Obfs.Deobfuscate(c.readBuf[:n], p)
