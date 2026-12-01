@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/logger"
@@ -236,12 +237,14 @@ func (r *packetReceiverRegistry) fetch(entry *directPacketReceiverEntry) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	entry.pending = entry.pending[:0]
+	// Scratch for the length probe below; see directPacketReceiverPeekLen.
+	// It stays on the stack.
+	var peek [1]byte
 	for range directPacketReceiverBatchSize {
 		if !entry.active.Load() {
 			return
 		}
-		var peek [1]byte
-		packetLen, _, err := unix.Recvfrom(entry.fd, peek[:], unix.MSG_DONTWAIT|unix.MSG_PEEK|unix.MSG_TRUNC)
+		packetLen, err := directPacketReceiverPeekLen(entry.fd, &peek)
 		if err != nil {
 			if err == unix.EAGAIN || err == unix.EWOULDBLOCK || err == unix.EINTR {
 				if err == unix.EINTR {
@@ -432,6 +435,22 @@ func directPacketReceiverFD(conn *directPacketConn) (int, error) {
 		return -1, fmt.Errorf("invalid direct UDP socket descriptor")
 	}
 	return fd, nil
+}
+
+// directPacketReceiverPeekLen returns the length of the oldest datagram
+// queued on fd without consuming it (MSG_PEEK|MSG_TRUNC), with the same
+// non-blocking and errno behaviour as unix.Recvfrom. It goes through the raw
+// syscall ABI with a NULL source address: fetch never looks at the peer
+// address of this probe, and unix.Recvfrom would have the kernel copy it,
+// heap-allocate its address buffer and then issue getsockopt(SO_PROTOCOL) to
+// decode it. scratch is written by the kernel and never read.
+func directPacketReceiverPeekLen(fd int, scratch *[1]byte) (int, error) {
+	n, _, errno := unix.Syscall6(unix.SYS_RECVFROM, uintptr(fd), uintptr(unsafe.Pointer(&scratch[0])), 1,
+		unix.MSG_DONTWAIT|unix.MSG_PEEK|unix.MSG_TRUNC, 0, 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
 }
 
 func directPacketReceiverAddrPort(sockaddr unix.Sockaddr) (netip.AddrPort, bool) {

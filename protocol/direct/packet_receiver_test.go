@@ -133,11 +133,16 @@ func mustUnixSend(t *testing.T, fd int, payload []byte) {
 	}
 }
 
-func mustListenDirectReceiverUDP(t *testing.T) *net.UDPConn {
+func mustListenDirectReceiverUDP(t testing.TB) *net.UDPConn {
 	t.Helper()
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	return mustListenDirectReceiverUDPOn(t, "udp4", net.IPv4(127, 0, 0, 1))
+}
+
+func mustListenDirectReceiverUDPOn(t testing.TB, network string, ip net.IP) *net.UDPConn {
+	t.Helper()
+	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: ip, Port: 0})
 	if err != nil {
-		t.Fatalf("ListenUDP() error = %v", err)
+		t.Fatalf("ListenUDP(%s) error = %v", network, err)
 	}
 	return conn
 }
