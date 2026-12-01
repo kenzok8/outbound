@@ -35,6 +35,12 @@ func (c *FakeNetPacketConn) Read(p []byte) (int, error) {
 // forwarding the declaration of the wrapped transport: SetWriteDeadline is
 // delegated to the underlying PacketConn unchanged, so the semantics — and
 // the declaration — belong to that transport, not to this wrapper.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *FakeNetPacketConn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.PacketConn)
+}
+
 func (c *FakeNetPacketConn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.PacketConn)
 }

@@ -98,6 +98,12 @@ type BufferedReaderConn struct {
 // SetWriteDeadline but not this optional method, so without the forward a
 // session-closing inner conn is invisible to deadline-arming callers - the
 // exact case the type's own documentation calls "pass straight through".
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *BufferedReaderConn) ReadDeadlineClosesSession() bool {
+	return ReadDeadlineClosesSession(c.Conn)
+}
+
 func (c *BufferedReaderConn) WriteDeadlineClosesSession() bool {
 	return WriteDeadlineClosesSession(c.Conn)
 }

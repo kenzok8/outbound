@@ -267,6 +267,12 @@ func (c *conn) CloseWrite() error {
 // netproxy.Conn, which promotes SetWriteDeadline but not this optional method,
 // so without the forward a session-closing inner conn (TUIC, hysteria2) would
 // be invisible to deadline-arming callers.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (c *conn) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(c.Conn)
+}
+
 func (c *conn) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(c.Conn)
 }

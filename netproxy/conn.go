@@ -140,6 +140,12 @@ type FakeNetConn struct {
 // SetWriteDeadline but not this optional method; without the forward a
 // session-closing inner conn behind this wrapper (e.g. TUIC under the HTTP/2
 // transport) is invisible to deadline-arming callers.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (conn *FakeNetConn) ReadDeadlineClosesSession() bool {
+	return ReadDeadlineClosesSession(conn.Conn)
+}
+
 func (conn *FakeNetConn) WriteDeadlineClosesSession() bool {
 	return WriteDeadlineClosesSession(conn.Conn)
 }
@@ -233,6 +239,12 @@ func (conn *fakeNetPacketConn) TransportDone() <-chan struct{} {
 // compatibility wrapper. Without this, a session-closing inner conn (e.g.
 // TUIC) is invisible to deadline-arming callers behind the wrapper, because
 // a dynamic interface embedding does not promote unknown methods.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (conn *fakeNetPacketConn) ReadDeadlineClosesSession() bool {
+	return ReadDeadlineClosesSession(conn.PacketConn)
+}
+
 func (conn *fakeNetPacketConn) WriteDeadlineClosesSession() bool {
 	return WriteDeadlineClosesSession(conn.PacketConn)
 }

@@ -160,6 +160,12 @@ func (ho *HTTPObfs) CloseWrite() error {
 // WriteDeadlineClosesSession implements netproxy.WriteDeadlineBehavior by
 // forwarding the declaration of the wrapped conn; see TLSObfs for why the
 // forward is required rather than inherited.
+// ReadDeadlineClosesSession implements netproxy.ReadDeadlineBehavior by
+// delegating to the wrapped conn, mirroring WriteDeadlineClosesSession.
+func (ho *HTTPObfs) ReadDeadlineClosesSession() bool {
+	return netproxy.ReadDeadlineClosesSession(ho.Conn)
+}
+
 func (ho *HTTPObfs) WriteDeadlineClosesSession() bool {
 	return netproxy.WriteDeadlineClosesSession(ho.Conn)
 }

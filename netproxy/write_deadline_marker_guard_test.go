@@ -80,12 +80,12 @@ type packageDecls struct {
 // type. It deliberately does NOT accept "some other type in this package
 // declares it", which is what made an earlier version of this guard blind to a
 // single wrapper losing its forward.
-func (p *packageDecls) declaresMarkerFor(typeName string) bool {
-	if p.methods[typeName+"."+markerMethod] {
+func (p *packageDecls) declaresMarkerFor(typeName, method string) bool {
+	if p.methods[typeName+"."+method] {
 		return true
 	}
 	for _, embedded := range p.embeddedTypes[typeName] {
-		if p.methods[embedded+"."+markerMethod] {
+		if p.methods[embedded+"."+method] {
 			return true
 		}
 	}
@@ -230,7 +230,7 @@ func TestWriteDeadlineMarkerCoversDelegatingWrappers(t *testing.T) {
 
 		for _, name := range candidates {
 			checked++
-			if decls.declaresMarkerFor(name) {
+			if decls.declaresMarkerFor(name, markerMethod) {
 				continue
 			}
 			t.Errorf("%s: type %s exposes SetWriteDeadline (declared, or promoted from an "+
@@ -255,7 +255,7 @@ func TestWriteDeadlineMarkerGuardSeesKnownTypes(t *testing.T) {
 		if !decls.types[name] {
 			t.Fatalf("transport/simpleobfs: type %s not found; the guard is scanning the wrong thing", name)
 		}
-		if !decls.declaresMarkerFor(name) {
+		if !decls.declaresMarkerFor(name, markerMethod) {
 			t.Fatalf("transport/simpleobfs: %s.%s not detected", name, markerMethod)
 		}
 		if !decls.embedsDeadlineConn[name] {
@@ -293,7 +293,7 @@ func (c *erasedConn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWrit
 	if !decls.embedsDeadlineConn["erasedConn"] {
 		t.Fatal("scanner missed the embedded deadline-bearing conn")
 	}
-	if decls.declaresMarkerFor("erasedConn") {
+	if decls.declaresMarkerFor("erasedConn", markerMethod) {
 		t.Fatal("scanner reported a marker the synthetic package does not declare")
 	}
 }
