@@ -191,6 +191,14 @@ func oobPeerIsAddressable(conn net.PacketConn) bool {
 	return addr == nil || isUDP
 }
 
+// ReadFrom receives one obfuscated datagram, deobfuscates it into p and
+// returns the plaintext length. It is a QUIC underlay read only by quic-go,
+// which supplies protocol.MaxPacketBufferSize (1452 bytes) and treats any
+// read error as fatal to the whole transport (its listen loop closes on
+// error). For that consumer a deobfuscated datagram that does not fit p is
+// dropped without an error (Deobfuscate returns 0 and the loop reads on)
+// rather than reported as netproxy.DatagramDropped: the typed drop is the
+// contract of the proxy-level packet conns dae polls, not of this underlay.
 func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	for {
 		c.readMutex.Lock()
