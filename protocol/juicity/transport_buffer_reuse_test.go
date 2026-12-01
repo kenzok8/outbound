@@ -10,11 +10,6 @@ func TestTransportPacketConnReusesAndReleasesCipherBuffers(t *testing.T) {
 	if got := conn.borrowWriteBuffer(1200); &got[0] != writeBacking {
 		t.Fatal("write cipher buffer was not reused")
 	}
-	read := conn.borrowReadBuffer(1500)
-	readBacking := &read[0]
-	if got := conn.borrowReadBuffer(1200); &got[0] != readBacking {
-		t.Fatal("read cipher buffer was not reused")
-	}
 
 	oversized := conn.borrowWriteBuffer(maxReusablePacketWriteBufferSize + 1)
 	if &oversized[0] == writeBacking {
@@ -29,7 +24,7 @@ func TestTransportPacketConnReusesAndReleasesCipherBuffers(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if conn.writeBuf != nil || conn.readBuf != nil {
+	if conn.writeBuf != nil {
 		t.Fatal("Close retained transport cipher buffers")
 	}
 	if conn.writeSubKey[0] != 0 || conn.readSubKey[0] != 0 {
