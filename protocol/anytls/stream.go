@@ -26,7 +26,7 @@ type stream struct {
 	*session
 
 	inbound   chan pool.PB
-	readBuf   []byte
+	readBuf   []byte  // unread plaintext of the current chunk; nil when empty
 	readBufPB pool.PB // pool buffer backing readBuf; nil when readBuf is empty or not pool-backed
 
 	writeMutex sync.Mutex
@@ -108,10 +108,14 @@ func (c *stream) Read(b []byte) (n int, err error) {
 	return c.readLocked(b)
 }
 
+// readLocked copies from readBuf and refills it from inbound. A pool buffer
+// goes back to the pool together with the slice that aliases it: readBuf is
+// set to nil wherever readBufPB is returned, here and in closeLocal.
 func (c *stream) readLocked(b []byte) (n int, err error) {
 	for len(c.readBuf) == 0 {
 		// Return the previous pool buffer before getting a new chunk.
 		if c.readBufPB != nil {
+			c.readBuf = nil
 			pool.Put(c.readBufPB)
 			c.readBufPB = nil
 		}
@@ -129,6 +133,10 @@ func (c *stream) readLocked(b []byte) (n int, err error) {
 	n = copy(b, c.readBuf)
 	c.readBuf = c.readBuf[n:]
 	if len(c.readBuf) == 0 && c.readBufPB != nil {
+		// The drained slice (empty, but still carrying the pool buffer's base
+		// pointer and capacity) kept the returned buffer reachable for the
+		// stream's whole life: 256 drained streams pinned 8 MiB.
+		c.readBuf = nil
 		pool.Put(c.readBufPB)
 		c.readBufPB = nil
 	}
