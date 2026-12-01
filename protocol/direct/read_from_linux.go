@@ -48,7 +48,7 @@ func newRawReadState(c *directPacketConn) *rawReadState {
 	if c.UDPConn != nil {
 		// A nil UDPConn (or one without a descriptor) keeps raw == nil and
 		// falls back to Go's own path, which reports the same error as before.
-		st.raw, _ = c.UDPConn.SyscallConn()
+		st.raw, _ = c.SyscallConn()
 	}
 	st.cb = st.readFD
 	return st
@@ -141,14 +141,15 @@ type zoneNameCache struct {
 func (z *zoneNameCache) name(index int) string {
 	z.mu.Lock()
 	if z.fetched.IsZero() || time.Since(z.fetched) > time.Minute {
-		ifcs, err := net.Interfaces()
-		if err == nil {
+		// Stamp before the attempt, as net's zoneCache does: while netlink is
+		// down the previous names serve and the next dump waits a minute.
+		z.fetched = time.Now()
+		if ifcs, err := net.Interfaces(); err == nil {
 			names := make(map[int]string, len(ifcs))
 			for _, ifc := range ifcs {
 				names[ifc.Index] = ifc.Name
 			}
 			z.names = names
-			z.fetched = time.Now()
 		}
 	}
 	name := z.names[index]

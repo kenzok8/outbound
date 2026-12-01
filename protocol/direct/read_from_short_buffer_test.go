@@ -45,7 +45,7 @@ func udpPair(t *testing.T, ip string) (srv, cli *net.UDPConn) {
 	}
 	cli, err = net.DialUDP("udp", nil, srv.LocalAddr().(*net.UDPAddr))
 	if err != nil {
-		srv.Close()
+		_ = srv.Close()
 		t.Fatalf("DialUDP(%s): %v", ip, err)
 	}
 	t.Cleanup(func() {
@@ -70,7 +70,7 @@ func loopbackCarriesDatagram(srv, cli *net.UDPConn, size int) bool {
 		return false
 	}
 	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
-	defer srv.SetReadDeadline(time.Time{})
+	defer func() { _ = srv.SetReadDeadline(time.Time{}) }()
 	buf := make([]byte, 65536)
 	n, _, err := srv.ReadFromUDPAddrPort(buf)
 	return err == nil && n == size
@@ -272,7 +272,7 @@ func TestDirectPacketConnReadFromAddrMatchesGoRead(t *testing.T) {
 	if err != nil {
 		t.Skipf("dual-stack UDP unavailable: %v", err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	conn := &directPacketConn{UDPConn: srv, FullCone: true}
 
 	clients := []struct {
@@ -288,7 +288,7 @@ func TestDirectPacketConnReadFromAddrMatchesGoRead(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DialUDP: %v", err)
 			}
-			defer cli.Close()
+			defer func() { _ = cli.Close() }()
 
 			// One datagram through Go's own read, one through the conn. If
 			// Go's own read cannot see the datagram, the environment does not
