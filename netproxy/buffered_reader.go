@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -53,9 +54,18 @@ type AlreadyReadBuffered interface {
 // semantics and any SO_MARK / socket options set on the raw fd are
 // preserved unchanged.
 //
-// Buffer lifecycle: the backing array comes from the shared byte pool and is
-// returned exactly once, by whichever of two paths finds the read loop over
-// with no reader left inside reader.Read:
+// Buffer lifecycle: the backing array comes from the shared byte pool. For a
+// socket underlay (one exposing syscall.Conn, as the plain TCP dial paths
+// hand over) the reader is built with zbufio.NewReaderSizeRawConn and parks on
+// no window at all: a read that finds nothing queued gives the window back to
+// the pool before blocking in the runtime's network poller and takes one
+// again when the peer sends, with the same full-size reads and syscall
+// pattern as before. Any other underlay keeps its window while blocked, as it
+// always did.
+//
+// The final release ends the connection's use of the window, exactly once, by
+// whichever of two paths finds the read loop over with no reader left inside
+// reader.Read:
 //
 //   - Read observed a terminal error (EOF, net.ErrClosed, cancellation) and
 //     the buffered window is drained: the read loop's own exit path;
@@ -63,8 +73,9 @@ type AlreadyReadBuffered interface {
 //     torn down without a draining read.
 //
 // Retryable errors (notably read-deadline timeouts) release nothing, so
-// timeout-retry loops keep their buffer. A connection abandoned without Close
-// or a terminal read keeps its buffer for GC, which is the pre-pooling
+// timeout-retry loops keep their reader (a socket reader simply takes a fresh
+// window for the retry). A connection abandoned without Close or a terminal
+// read keeps whatever window it holds for GC, which is the pre-pooling
 // behavior. Every release requires an empty buffered window, so no readable
 // byte is ever discarded. A panic raised inside reader.Read by a misbehaving
 // underlay counts like any other exit: the read is dropped from the in-flight
@@ -122,13 +133,27 @@ func NewBufferedReaderConn(c Conn, size int) Conn {
 
 // ForceBufferedReaderConn always allocates the bufio wrapper. Used by
 // tests that must exercise IntrinsicConn peeling through the wrap.
+//
+// An underlay that is a socket (it exposes syscall.Conn) gets the reader that
+// parks on no window (zbufio.NewReaderSizeRawConn); see the type comment for
+// the lifecycle contract.
 func ForceBufferedReaderConn(c Conn, size int) *BufferedReaderConn {
 	if size <= 0 {
 		size = defaultReadBufferSize
 	}
+	rd := readerOf{c}
+	var reader *zbufio.Reader
+	if sc, ok := c.(syscall.Conn); ok {
+		if raw, err := sc.SyscallConn(); err == nil {
+			reader = zbufio.NewReaderSizeRawConn(rd, size, raw)
+		}
+	}
+	if reader == nil {
+		reader = zbufio.NewReaderSize(rd, size)
+	}
 	return &BufferedReaderConn{
 		Conn:   c,
-		reader: zbufio.NewReaderSize(readerOf{c}, size),
+		reader: reader,
 	}
 }
 
