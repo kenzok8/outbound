@@ -37,6 +37,29 @@ func assertDatagramDrop(t *testing.T, err error) {
 	}
 }
 
+// readFromResult is one completed ReadFrom.
+type readFromResult struct {
+	n    int
+	addr netip.AddrPort
+	err  error
+}
+
+// startReadFrom starts one ReadFrom and returns where its result will be,
+// once the read is active on the transport. A datagram must only be sent
+// after that: one that arrives before the transport serves this conn is
+// dropped, which under load took the first datagram of a test that sent
+// first and read after.
+func startReadFrom(t *testing.T, conn *TransportPacketConn, buf []byte) <-chan readFromResult {
+	t.Helper()
+	result := make(chan readFromResult, 1)
+	go func() {
+		n, addr, err := conn.ReadFrom(buf)
+		result <- readFromResult{n, addr, err}
+	}()
+	waitForActiveTransportRead(t, conn)
+	return result
+}
+
 // TestTransportPacketConnReadFromOversizedDatagramIsDroppedNotTruncated locks
 // the polling contract of the raw-socket auth conn over a real quic.Transport:
 // a complete datagram whose plaintext does not fit the caller's buffer is
@@ -102,12 +125,14 @@ func TestTransportPacketConnReadFromOversizedDatagramIsDroppedNotTruncated(t *te
 			if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatalf("SetReadDeadline: %v", err)
 			}
+
+			buf := make([]byte, tc.bufSize)
+			first := startReadFrom(t, conn, buf)
 			if _, err := peer.Write(seal(payload)); err != nil {
 				t.Fatalf("Write: %v", err)
 			}
-
-			buf := make([]byte, tc.bufSize)
-			n, addr, err := conn.ReadFrom(buf)
+			r := <-first
+			n, addr, err := r.n, r.addr, r.err
 			if tc.payloadSize > tc.bufSize {
 				// (a) short buffer: typed drop, nothing delivered.
 				assertDatagramDrop(t, err)
@@ -129,11 +154,13 @@ func TestTransportPacketConnReadFromOversizedDatagramIsDroppedNotTruncated(t *te
 
 			// (b) The oversized datagram was consumed: the next one is
 			// deliverable.
+			big := make([]byte, 65536)
+			second := startReadFrom(t, conn, big)
 			if _, err := peer.Write(seal(next)); err != nil {
 				t.Fatalf("Write next: %v", err)
 			}
-			big := make([]byte, 65536)
-			n, addr, err = conn.ReadFrom(big)
+			r = <-second
+			n, addr, err = r.n, r.addr, r.err
 			if err != nil {
 				t.Fatalf("second ReadFrom error = %v, want nil", err)
 			}
@@ -171,10 +198,11 @@ func TestTransportPacketConnReadFromCutDatagramStillFailsAuthentication(t *testi
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
+	read := startReadFrom(t, conn, make([]byte, 65536))
 	if _, err := peer.Write(padded); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	_, _, err = conn.ReadFrom(make([]byte, 65536))
+	err = (<-read).err
 	if err == nil {
 		t.Fatal("cut datagram must fail authentication")
 	}
