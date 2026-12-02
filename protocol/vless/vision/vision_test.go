@@ -1,8 +1,10 @@
 package vision
 
 import (
+	"bytes"
 	gotls "crypto/tls"
 	"net"
+	"reflect"
 	"testing"
 
 	"github.com/daeuniverse/outbound/netproxy"
@@ -19,6 +21,35 @@ func (w *intrinsicConnWrapper) IntrinsicConn() netproxy.Conn {
 	return w.intrinsic
 }
 
+// requireResolvedTLSBuffers checks that NewConn resolved the TLS connection's
+// internal readers. input is always a value in the connection. rawInput is a
+// value in Go 1.27 crypto/tls and upstream uTLS, so it is always resolved;
+// Go 1.28 crypto/tls and the olicesx/utls fork pool it and keep it nil until
+// the connection has buffered input, which a connection that has not read a
+// record never has.
+func requireResolvedTLSBuffers(t *testing.T, conn *Conn, tlsConn any) {
+	t.Helper()
+	if conn.input == nil {
+		t.Fatal("expected the internal input reader to be resolved")
+	}
+	field, ok := reflect.TypeOf(tlsConn).Elem().FieldByName("rawInput")
+	if !ok {
+		t.Fatal("rawInput field not found on the TLS connection")
+	}
+	switch field.Type {
+	case reflect.TypeOf(bytes.Buffer{}):
+		if conn.rawInput == nil {
+			t.Fatal("expected internal rawInput to be resolved")
+		}
+	case reflect.TypeOf((*bytes.Buffer)(nil)):
+		if conn.rawInput != nil {
+			t.Fatalf("expected no rawInput on a connection that has not buffered input, got %#v", conn.rawInput)
+		}
+	default:
+		t.Fatalf("unexpected rawInput type %v", field.Type)
+	}
+}
+
 func TestNewConnAcceptsTLSConn(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = client.Close() }()
@@ -29,9 +60,7 @@ func TestNewConnAcceptsTLSConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn returned error: %v", err)
 	}
-	if conn.input == nil || conn.rawInput == nil {
-		t.Fatal("expected internal TLS buffers to be resolved")
-	}
+	requireResolvedTLSBuffers(t, conn, tlsConn)
 }
 
 func TestNewConnAcceptsUTLSConn(t *testing.T) {
@@ -44,9 +73,7 @@ func TestNewConnAcceptsUTLSConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn returned error: %v", err)
 	}
-	if conn.input == nil || conn.rawInput == nil {
-		t.Fatal("expected internal uTLS buffers to be resolved")
-	}
+	requireResolvedTLSBuffers(t, conn, uConn)
 }
 
 func TestNewConnAcceptsRealityConn(t *testing.T) {
@@ -60,9 +87,7 @@ func TestNewConnAcceptsRealityConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn returned error: %v", err)
 	}
-	if conn.input == nil || conn.rawInput == nil {
-		t.Fatal("expected internal REALITY buffers to be resolved")
-	}
+	requireResolvedTLSBuffers(t, conn, uConn)
 }
 
 func TestNewConnRejectsUnsupportedIntrinsicConn(t *testing.T) {
@@ -91,9 +116,7 @@ func TestNewConnAcceptsBufferedReaderWrappedTLSConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn returned error: %v", err)
 	}
-	if conn.input == nil || conn.rawInput == nil {
-		t.Fatal("expected internal TLS buffers to be resolved through the bufio wrapper")
-	}
+	requireResolvedTLSBuffers(t, conn, tlsConn)
 }
 
 // TestNewConnAcceptsBufferedReaderWrappedRealityConn mirrors the TLS test
@@ -111,7 +134,5 @@ func TestNewConnAcceptsBufferedReaderWrappedRealityConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn returned error: %v", err)
 	}
-	if conn.input == nil || conn.rawInput == nil {
-		t.Fatal("expected internal REALITY buffers to be resolved through the bufio wrapper")
-	}
+	requireResolvedTLSBuffers(t, conn, uConn)
 }
