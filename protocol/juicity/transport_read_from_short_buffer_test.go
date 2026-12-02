@@ -57,7 +57,7 @@ func TestTransportPacketConnReadFromOversizedDatagramIsDroppedNotTruncated(t *te
 	if err != nil {
 		t.Fatalf("DialUDP: %v", err)
 	}
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 
 	// Juicity keeps the first two salt bytes at zero so the first wire byte
 	// never looks like a QUIC header and quic-go routes the datagram to the
@@ -155,7 +155,7 @@ func TestTransportPacketConnReadFromCutDatagramStillFailsAuthentication(t *testi
 	if err != nil {
 		t.Fatalf("DialUDP: %v", err)
 	}
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 
 	// The plaintext fits the caller's buffer with room to spare, so a drop
 	// here would be a misreport: the failure is the transport's cut.
