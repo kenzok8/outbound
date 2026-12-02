@@ -13,7 +13,7 @@ require (
 	github.com/gorilla/websocket v1.5.0
 	github.com/json-iterator/go v1.1.12
 	github.com/mzz2017/disk-bloom v1.0.1
-	github.com/olicesx/quic-go v0.0.0-20261128085253-84aaa9da6f47
+	github.com/olicesx/quic-go v0.0.0-20261202023245-1d7660ae3d9b
 	github.com/refraction-networking/utls v1.8.2
 	github.com/sagernet/sing v0.6.0
 	github.com/sagernet/sing-shadowtls v0.2.0
@@ -58,4 +58,10 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/olicesx/quic-go => github.com/olicesx/quic-go v0.0.0-20261128085253-84aaa9da6f47
+replace github.com/olicesx/quic-go => github.com/olicesx/quic-go v0.0.0-20261202023245-1d7660ae3d9b
+
+// github.com/olicesx/utls is refraction-networking/utls v1.8.2 plus the port of
+// Go crypto/tls commit 0d1836382fd0: connections blocked in Read no longer pin
+// a record-sized rawInput buffer or the handshake buffer (about 18 KiB less per
+// idle TLS 1.3 connection).
+replace github.com/refraction-networking/utls => github.com/olicesx/utls v1.8.3-0.20261202030609-d2583716a758
