@@ -50,6 +50,9 @@ func New(c net.Conn) *Conn {
 // because crypto/tls reuses its record output buffers after Write returns.
 func (c *Conn) Write(p []byte) (int, error) {
 	c.mu.Lock()
+	if c.buf == nil && len(p) > bufIdleCap {
+		c.buf = getBurstBuf(len(p))
+	}
 	c.buf = append(c.buf, p...)
 	n := len(c.buf)
 	c.mu.Unlock()
@@ -63,6 +66,48 @@ func (c *Conn) Write(p []byte) (int, error) {
 
 const bufHardLimit = 128 << 10
 
+// bufIdleCap is the most a connection keeps between bursts without borrowing
+// from the pool. Bursts up to this size (handshake records, close_notify,
+// KeyUpdate responses) stay allocation-free on the connection's own buffer. A
+// buffer that grew for a larger burst is returned to burstPool when its flush
+// completes, so an idle connection never holds the working memory of its
+// largest write.
+const bufIdleCap = 4 << 10
+
+// burstPool recycles the buffers of large write bursts. Bulk senders flush a
+// burst every few records: borrowing instead of reallocating keeps them at one
+// buffer per burst in flight. Buffers no burst claims are dropped by the
+// garbage collector, as with any sync.Pool, so the pool never holds more than
+// the bursts between two collections.
+var burstPool = sync.Pool{New: func() any { return make([]byte, 0, 64<<10) }}
+
+// getBurstBuf returns a buffer with room for n bytes, for a burst larger than
+// bufIdleCap. Callers hold c.mu.
+func getBurstBuf(n int) []byte {
+	b := burstPool.Get().([]byte)[:0]
+	if cap(b) < n {
+		b = make([]byte, 0, n)
+	}
+	return b
+}
+
+// releaseBurst resets the connection's buffer once its flush is over,
+// returning it to the pool when it outgrew bufIdleCap. Buffers past the hard
+// limit are not worth keeping. Callers hold c.mu.
+func (c *Conn) releaseBurst() {
+	if cap(c.buf) > bufIdleCap {
+		if cap(c.buf) <= bufHardLimit {
+			// Boxing the slice header is the one allocation a large burst costs
+			// (24 bytes per 72 KiB, measured); a sync.Pool is still the right
+			// home for these because it lets the collector reclaim idle buffers.
+			burstPool.Put(c.buf[:0]) //nolint:staticcheck // SA6002: see above
+		}
+		c.buf = nil
+		return
+	}
+	c.buf = c.buf[:0]
+}
+
 // Flush writes accumulated records with a single socket write.
 func (c *Conn) Flush() error {
 	c.mu.Lock()
@@ -71,11 +116,11 @@ func (c *Conn) Flush() error {
 		return nil
 	}
 	if wd := c.wdNano.Load(); wd != 0 && !time.Unix(0, wd).After(time.Now()) {
-		c.buf = c.buf[:0]
+		c.releaseBurst()
 		return os.ErrDeadlineExceeded
 	}
 	_, err := c.Conn.Write(c.buf)
-	c.buf = c.buf[:0]
+	c.releaseBurst()
 	return err
 }
 
