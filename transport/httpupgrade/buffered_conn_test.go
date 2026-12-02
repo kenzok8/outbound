@@ -59,7 +59,7 @@ func (d *pipeDialer) DialContext(context.Context, string, string) (netproxy.Conn
 	client, server := net.Pipe()
 	d.client = &probeConn{Conn: client}
 	go func() {
-		defer server.Close()
+		defer func() { _ = server.Close() }()
 		d.serve(server)
 	}()
 	return d.client, nil
@@ -119,7 +119,7 @@ func TestBufferedConnReleasesReaderOncePreReadBytesDrain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialContext() error = %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	bc, ok := conn.(*bufferedConn)
 	if !ok {
@@ -254,7 +254,7 @@ func TestDialContextPreservesPrefixLargerThanReaderBuffer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialContext() error = %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	bc, ok := conn.(*bufferedConn)
 	if !ok {

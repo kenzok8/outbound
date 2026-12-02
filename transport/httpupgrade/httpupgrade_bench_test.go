@@ -17,7 +17,7 @@ type benchDialer struct{ prefix int }
 func (d *benchDialer) DialContext(context.Context, string, string) (netproxy.Conn, error) {
 	client, server := net.Pipe()
 	go func() {
-		defer server.Close()
+		defer func() { _ = server.Close() }()
 		if !readRequestHead(server) {
 			return
 		}
