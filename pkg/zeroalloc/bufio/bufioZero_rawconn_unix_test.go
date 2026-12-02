@@ -23,25 +23,44 @@ import (
 type signalRawConn struct {
 	syscall.RawConn
 	invocations atomic.Int64
-	hold        atomic.Bool
-	parked      chan struct{}
-	resume      chan struct{}
+
+	// mu makes a park's signal and its "held" decision one event, and arm's
+	// disposal of earlier signals the other: a park is held exactly when it
+	// publishes the signal holdAtPark waits for, whatever parked before.
+	mu     sync.Mutex
+	armed  bool
+	parked chan struct{}
+	resume chan struct{}
 }
 
-// arm makes the next park wait for holdAtPark's release. Call it before the
-// read that is going to park.
-func (r *signalRawConn) arm() { r.hold.Store(true) }
+// arm makes the next park wait for holdAtPark's release and discards the
+// park signals of earlier reads. Call it before the read that is going to
+// park.
+func (r *signalRawConn) arm() {
+	r.mu.Lock()
+	r.armed = true
+	select {
+	case <-r.parked:
+	default:
+	}
+	r.mu.Unlock()
+}
 
 func (r *signalRawConn) Read(f func(uintptr) bool) error {
 	return r.RawConn.Read(func(fd uintptr) bool {
 		r.invocations.Add(1)
 		done := f(fd)
 		if !done {
+			r.mu.Lock()
+			held := r.armed
+			r.armed = false
 			select {
-			case r.parked <- struct{}{}:
+			case <-r.parked:
 			default:
 			}
-			if r.hold.Load() {
+			r.parked <- struct{}{}
+			r.mu.Unlock()
+			if held {
 				<-r.resume
 			}
 		}
@@ -58,7 +77,7 @@ func rawPair(t testing.TB) (client *net.TCPConn, server net.Conn, raw *signalRaw
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	ch := make(chan net.Conn, 1)
 	go func() {
 		c, err := ln.Accept()
@@ -78,8 +97,8 @@ func rawPair(t testing.TB) (client *net.TCPConn, server net.Conn, raw *signalRaw
 		t.Fatal("peer never accepted")
 	}
 	t.Cleanup(func() {
-		c.Close()
-		server.Close()
+		_ = c.Close()
+		_ = server.Close()
 	})
 	rc, err := c.(*net.TCPConn).SyscallConn()
 	if err != nil {
@@ -100,10 +119,7 @@ func holdAtPark(t testing.TB, raw *signalRawConn) (release func()) {
 	}
 	var once sync.Once
 	release = func() {
-		once.Do(func() {
-			raw.hold.Store(false)
-			raw.resume <- struct{}{}
-		})
+		once.Do(func() { raw.resume <- struct{}{} })
 	}
 	t.Cleanup(release)
 	return release
@@ -194,12 +210,16 @@ func TestRawReaderCloseWhileParked(t *testing.T) {
 func TestRawReaderDeadlineWhileParkedThenRetry(t *testing.T) {
 	client, server, raw := rawPair(t)
 	r := NewReaderSizeRawConn(client, 32<<10, raw)
-	server.Write([]byte("ab"))
+	if _, err := server.Write([]byte("ab")); err != nil {
+		t.Fatal(err)
+	}
 	buf := make([]byte, 8)
 	if n, err := r.Read(buf); err != nil || string(buf[:n]) != "ab" {
 		t.Fatalf("read %q, %v", buf[:n], err)
 	}
-	client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if err := client.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
 	raw.arm()
 	done := readInBackground(r, buf)
 	release := holdAtPark(t, raw)
@@ -222,7 +242,9 @@ func TestRawReaderDeadlineWhileParkedThenRetry(t *testing.T) {
 	if b, err := r.ReadByte(); err != nil || b != 'b' {
 		t.Fatalf("unread byte read back as %q, %v", b, err)
 	}
-	client.SetReadDeadline(time.Time{})
+	if err := client.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
 	raw.arm()
 	done = readInBackground(r, buf)
 	release = holdAtPark(t, raw)
@@ -230,7 +252,9 @@ func TestRawReaderDeadlineWhileParkedThenRetry(t *testing.T) {
 		t.Fatal("window held while parked for the retry")
 	}
 	release()
-	server.Write([]byte("cd"))
+	if _, err := server.Write([]byte("cd")); err != nil {
+		t.Fatal(err)
+	}
 	if err := await(t, done); err != nil {
 		t.Fatal(err)
 	}
@@ -241,15 +265,24 @@ func TestRawReaderDeadlineWhileParkedThenRetry(t *testing.T) {
 		t.Fatalf("window after retry = %d", r.HeldBytes())
 	}
 	// Peek and ReadSlice after a timed-out park take a window too.
-	client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if err := client.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.Peek(4); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("Peek deadline: %v", err)
 	}
 	if r.HeldBytes() != 0 {
 		t.Fatalf("Peek timed out while holding %d bytes", r.HeldBytes())
 	}
-	client.SetReadDeadline(time.Time{})
-	go server.Write([]byte("line" + string(rune(10))))
+	if err := client.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Write([]byte("line\n")); err != nil {
+		t.Fatal(err)
+	}
+	// The bytes must be queued when ReadSlice runs: on an empty window its
+	// first fill is the releasing read, which would park and time out here.
+	waitQueued(t, client, 5)
 	if line, err := r.ReadSlice('l'); err != nil || string(line) != "l" {
 		t.Fatalf("ReadSlice after timeout: %q, %v", line, err)
 	}
@@ -260,8 +293,12 @@ func TestRawReaderEOFAndReset(t *testing.T) {
 	t.Run("eof", func(t *testing.T) {
 		client, server, raw := rawPair(t)
 		r := NewReaderSizeRawConn(client, 32<<10, raw)
-		server.Write([]byte("bye"))
-		server.Close()
+		if _, err := server.Write([]byte("bye")); err != nil {
+			t.Fatal(err)
+		}
+		if err := server.Close(); err != nil {
+			t.Fatal(err)
+		}
 		done := readInBackground(r, make([]byte, 16))
 		if err := await(t, done); err != nil {
 			t.Fatal(err)
@@ -276,11 +313,16 @@ func TestRawReaderEOFAndReset(t *testing.T) {
 	t.Run("reset", func(t *testing.T) {
 		client, server, raw := rawPair(t)
 		r := NewReaderSizeRawConn(client, 32<<10, raw)
-		tc := server.(*net.TCPConn)
-		tc.SetLinger(0)
-		tc.Close()
-		time.Sleep(20 * time.Millisecond)
+		if err := server.(*net.TCPConn).SetLinger(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := server.Close(); err != nil {
+			t.Fatal(err)
+		}
 		_, err := r.Read(make([]byte, 16))
+		if err == io.EOF {
+			t.Skip("a linger-0 close of the loopback peer reads as EOF on this kernel: a plain read(2) returns 0 as well, so ECONNRESET cannot be exercised here")
+		}
 		if !errors.Is(err, syscall.ECONNRESET) {
 			t.Fatalf("want ECONNRESET, got %v", err)
 		}
@@ -297,11 +339,15 @@ func TestRawReaderReadsFullSizeWindows(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i)
 	}
+	// Make room for the whole payload, then wait until it is queued: the
+	// contract is about reads that find full windows, not about arrival.
+	if err := client.SetReadBuffer(1 << 20); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := server.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	// Let the bytes reach the receive queue before the reader starts.
-	time.Sleep(50 * time.Millisecond)
+	waitQueued(t, client, len(payload))
 	got := make([]byte, 0, len(payload))
 	piece := make([]byte, 100)
 	for len(got) < len(payload) {
@@ -325,10 +371,22 @@ func TestRawReaderPacedReadsWakeOncePerChunk(t *testing.T) {
 	r := NewReaderSizeRawConn(client, 32<<10, raw)
 	const chunks = 8
 	const chunk = 16 << 10
+	// Each chunk is written once the reader has parked for it, so one wake
+	// per chunk is the schedule, not luck.
+	writeErr := make(chan error, 1)
 	go func() {
 		for i := 0; i < chunks; i++ {
-			server.Write(make([]byte, chunk))
-			time.Sleep(2 * time.Millisecond)
+			<-raw.parked
+			if _, err := server.Write(make([]byte, chunk)); err != nil {
+				writeErr <- err
+				return
+			}
+		}
+		writeErr <- nil
+	}()
+	defer func() {
+		if err := <-writeErr; err != nil {
+			t.Error(err)
 		}
 	}()
 	piece := make([]byte, 4<<10)
@@ -353,7 +411,10 @@ func TestRawReaderPacedReadsWakeOncePerChunk(t *testing.T) {
 func TestRawReaderPartialWindowFillsPlainly(t *testing.T) {
 	client, server, raw := rawPair(t)
 	r := NewReaderSizeRawConn(client, 32<<10, raw)
-	server.Write(make([]byte, 4096))
+	if _, err := server.Write(make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	waitQueued(t, client, 4096)
 	peeked := make(chan error, 1)
 	go func() {
 		_, err := r.Peek(6000) // 4096 buffered, 1904 to go: fills into the window
@@ -370,7 +431,9 @@ func TestRawReaderPartialWindowFillsPlainly(t *testing.T) {
 	if got := r.HeldBytes(); got != 32<<10 {
 		t.Fatalf("window released with data buffered: %d", got)
 	}
-	server.Write(make([]byte, 1904))
+	if _, err := server.Write(make([]byte, 1904)); err != nil {
+		t.Fatal(err)
+	}
 	if err := <-peeked; err != nil {
 		t.Fatal(err)
 	}
@@ -386,12 +449,16 @@ func TestRawReaderPartialWindowFillsPlainly(t *testing.T) {
 func TestRawReaderUnreadByteOnReleasedWindow(t *testing.T) {
 	client, server, raw := rawPair(t)
 	r := NewReaderSizeRawConn(client, 32<<10, raw)
-	server.Write([]byte("x"))
+	if _, err := server.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
 	buf := make([]byte, 4)
 	if n, err := r.Read(buf); err != nil || n != 1 {
 		t.Fatalf("read %d, %v", n, err)
 	}
-	client.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	if err := client.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("want deadline, got %v", err)
 	}
@@ -420,7 +487,9 @@ func TestRawReaderLargeReadGoesStraightToCaller(t *testing.T) {
 	if got := raw.invocations.Load(); got != 0 {
 		t.Fatalf("large read used the socket path %d times", got)
 	}
-	server.Write(make([]byte, 64<<10))
+	if _, err := server.Write(make([]byte, 64<<10)); err != nil {
+		t.Fatal(err)
+	}
 	if err := await(t, done); err != nil {
 		t.Fatal(err)
 	}

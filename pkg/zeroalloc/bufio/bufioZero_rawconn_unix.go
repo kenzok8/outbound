@@ -24,7 +24,7 @@ import (
 // Only the buffered reads with an empty window release it. A large read that
 // goes straight into the caller's buffer parks on the caller's buffer, and
 // the partial fills of Peek and ReadSlice, which keep unread data in the
-// the window, park holding the window as before. Read errors are wrapped in a
+// window, park holding the window as before. Read errors are wrapped in a
 // *net.OpError like net.Conn.Read's (without the addresses): a zero read is
 // io.EOF, a close during the park net.ErrClosed and an expired deadline
 // os.ErrDeadlineExceeded. Deadlines set on the connection apply because the
