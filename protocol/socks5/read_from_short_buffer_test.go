@@ -196,7 +196,7 @@ type udpPacketConn struct {
 }
 
 func (c *udpPacketConn) ReadFrom(p []byte) (int, netip.AddrPort, error) {
-	return c.UDPConn.ReadFromUDPAddrPort(p)
+	return c.ReadFromUDPAddrPort(p)
 }
 
 func (c *udpPacketConn) WriteTo(p []byte, addr string) (int, error) {
@@ -204,7 +204,7 @@ func (c *udpPacketConn) WriteTo(p []byte, addr string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return c.UDPConn.WriteToUDPAddrPort(p, ap)
+	return c.WriteToUDPAddrPort(p, ap)
 }
 
 var _ netproxy.PacketConn = (*udpPacketConn)(nil)
@@ -217,7 +217,7 @@ func loopbackCarriesDatagram(relay, peer *net.UDPConn, size int) bool {
 		return false
 	}
 	_ = relay.SetReadDeadline(time.Now().Add(2 * time.Second))
-	defer relay.SetReadDeadline(time.Time{})
+	defer func() { _ = relay.SetReadDeadline(time.Time{}) }()
 	buf := make([]byte, 65536)
 	n, _, err := relay.ReadFromUDPAddrPort(buf)
 	return err == nil && n == size
@@ -232,12 +232,12 @@ func TestPktConnReadFromRealSocketOversizedReply(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListenUDP: %v", err)
 	}
-	defer relay.Close()
+	defer func() { _ = relay.Close() }()
 	peer, err := net.DialUDP("udp", nil, relay.LocalAddr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatalf("DialUDP: %v", err)
 	}
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	if !loopbackCarriesDatagram(relay, peer, 4096) {
 		t.Skip("loopback does not deliver 4096-byte datagrams here (needs a netns with lo MTU 65536, e.g. unshare -n)")
 	}
