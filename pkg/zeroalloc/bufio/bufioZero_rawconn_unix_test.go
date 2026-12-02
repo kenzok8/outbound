@@ -189,8 +189,8 @@ func TestRawReaderCloseWhileParked(t *testing.T) {
 	done := readInBackground(r, make([]byte, 16))
 	release := holdAtPark(t, raw)
 	release()
-	client.Close()
-	server.Close()
+	_ = client.Close()
+	_ = server.Close()
 	err := await(t, done)
 	if !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("close while parked: %v", err)

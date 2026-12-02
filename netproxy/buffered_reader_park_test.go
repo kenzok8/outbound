@@ -170,7 +170,7 @@ func TestBufferedReaderCloseWhileParkedReleases(t *testing.T) {
 			_, done, release := parkedRead(t, c, probe)
 			release()
 			if who == "peer" {
-				server.Close()
+				_ = server.Close()
 			} else {
 				_ = c.Close()
 			}
@@ -191,7 +191,7 @@ func TestBufferedReaderEOFWhileParkedReleases(t *testing.T) {
 		t.Fatalf("parked reader holds %d bytes", held)
 	}
 	release()
-	server.Close()
+	_ = server.Close()
 	<-done
 	if got := c.reader.Size(); got != 0 {
 		t.Fatalf("reader not released after EOF: size %d", got)
