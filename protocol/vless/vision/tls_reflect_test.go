@@ -10,9 +10,10 @@ import (
 
 // Vision reaches into the TLS connection for the bytes its Read has already
 // buffered. rawInput has had two layouts: a bytes.Buffer value (Go 1.27 and
-// upstream uTLS) and a *bytes.Buffer that is pooled while the connection is
-// blocked in Read (Go 1.28 and the olicesx/utls fork). Both must resolve to
-// the live buffer; anything else is refused before it is dereferenced.
+// upstream uTLS) and a *bytes.Buffer that the connection re-points on every
+// record read while it pools record buffers (Go 1.28 and the olicesx/utls
+// fork). Both must resolve to the live buffer, and keep doing so after a
+// re-point; anything else is refused before it is dereferenced.
 func TestVisionTLSReadBuffersResolveBothRawInputLayouts(t *testing.T) {
 	type valueLayout struct {
 		input    bytes.Reader
@@ -30,8 +31,8 @@ func TestVisionTLSReadBuffersResolveBothRawInputLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bytes.Buffer value: %v", err)
 	}
-	if fromValue.rawInput != &value.rawInput || fromValue.rawInput.String() != "raw record" {
-		t.Fatalf("bytes.Buffer value: rawInput resolves to %#v", fromValue.rawInput)
+	if got := fromValue.rawInput.get(); got != &value.rawInput || got.String() != "raw record" {
+		t.Fatalf("bytes.Buffer value: rawInput resolves to %#v", got)
 	}
 	if got, _ := fromValue.input.ReadByte(); got != 'a' {
 		t.Fatalf("bytes.Buffer value: input.ReadByte() = %q", got)
@@ -42,15 +43,21 @@ func TestVisionTLSReadBuffersResolveBothRawInputLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("*bytes.Buffer: %v", err)
 	}
-	if fromPointer.rawInput != pointer.rawInput || fromPointer.rawInput.String() != "raw record" {
-		t.Fatalf("*bytes.Buffer: rawInput resolves to %#v", fromPointer.rawInput)
+	if got := fromPointer.rawInput.get(); got != pointer.rawInput || got.String() != "raw record" {
+		t.Fatalf("*bytes.Buffer: rawInput resolves to %#v", got)
 	}
 
 	// A nil pointer means nothing is buffered, which the Conn already handles.
 	pointer.rawInput = nil
-	fromNil, err := visionTLSReadBuffersFor(reflect.TypeOf(pointer).Elem(), unsafe.Pointer(pointer))
-	if err != nil || fromNil.rawInput != nil {
-		t.Fatalf("*bytes.Buffer nil: rawInput = %#v, err = %v", fromNil.rawInput, err)
+	if got := fromPointer.rawInput.get(); got != nil {
+		t.Fatalf("*bytes.Buffer nil: rawInput = %#v", got)
+	}
+	// The pooled layout re-points the field on every record read, so the
+	// handle follows the field instead of naming the buffer that was there
+	// when it was created.
+	pointer.rawInput = bytes.NewBufferString("next record")
+	if got := fromPointer.rawInput.get(); got != pointer.rawInput || got.String() != "next record" {
+		t.Fatalf("*bytes.Buffer re-pointed: rawInput resolves to %#v", got)
 	}
 
 	type unknownLayout struct {

@@ -14,9 +14,48 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
+// visionTLSReadBuffers are the handles Vision uses to drain a TLS
+// connection's own record buffers at the commandPaddingDirect handoff.
 type visionTLSReadBuffers struct {
-	input    *bytes.Reader
-	rawInput *bytes.Buffer
+	// input is an embedded bytes.Reader, so its address is stable for the
+	// life of the connection.
+	input *bytes.Reader
+	// rawInput locates the connection's rawInput field instead of naming
+	// one buffer, because the connection does not always keep the same
+	// buffer there; see visionTLSRawInput.
+	rawInput visionTLSRawInput
+}
+
+// visionTLSRawInput locates a TLS connection's rawInput field.
+//
+// The field is a bytes.Buffer value in Go 1.27 crypto/tls and upstream utls,
+// and a *bytes.Buffer in Go 1.28 crypto/tls and the olicesx/utls fork, which
+// pools it so a connection blocked in Read stops pinning record-sized
+// buffers: it is nil while no input is buffered, the small input buffer for
+// short records and a pooled record buffer otherwise, and the connection
+// re-points it on every record read. The buffer therefore has to be resolved
+// when it is used, not captured once when the Vision conn is created: by the
+// commandPaddingDirect handoff the buffer captured then has usually been
+// returned to the pool and is empty, while the raw bytes that followed the
+// direct frame sit in the connection's current buffer.
+type visionTLSRawInput struct {
+	addr      unsafe.Pointer
+	byPointer bool
+}
+
+// get returns the connection's current rawInput buffer, or nil when the pooled
+// layout holds none. The caller must own the connection's reads, or have
+// otherwise established that no record read is in flight.
+func (r visionTLSRawInput) get() *bytes.Buffer {
+	if r.addr == nil {
+		return nil
+	}
+	if !r.byPointer {
+		return (*bytes.Buffer)(r.addr)
+	}
+	// Load the stored pointer as an unsafe.Pointer so the garbage collector
+	// still sees it.
+	return (*bytes.Buffer)(*(*unsafe.Pointer)(r.addr))
 }
 
 type visionTLSBufferOffsets struct {
@@ -98,16 +137,11 @@ func visionTLSReadBuffersFor(t reflect.Type, p unsafe.Pointer) (visionTLSReadBuf
 	if err != nil {
 		return visionTLSReadBuffers{}, err
 	}
-	var rawInput *bytes.Buffer
-	if offsets.rawInputByPointer {
-		// Load the stored pointer as an unsafe.Pointer so the garbage
-		// collector still sees it.
-		rawInput = (*bytes.Buffer)(*(*unsafe.Pointer)(unsafe.Add(p, offsets.rawInput)))
-	} else {
-		rawInput = (*bytes.Buffer)(unsafe.Add(p, offsets.rawInput))
-	}
 	return visionTLSReadBuffers{
-		input:    (*bytes.Reader)(unsafe.Add(p, offsets.input)),
-		rawInput: rawInput,
+		input: (*bytes.Reader)(unsafe.Add(p, offsets.input)),
+		rawInput: visionTLSRawInput{
+			addr:      unsafe.Add(p, offsets.rawInput),
+			byPointer: offsets.rawInputByPointer,
+		},
 	}, nil
 }

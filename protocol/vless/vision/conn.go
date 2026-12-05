@@ -58,9 +58,16 @@ type Conn struct {
 	overlayConn netproxy.Conn // (vless.Conn)
 	userUUID    []byte
 
-	tlsConn  netproxy.Conn
-	input    *bytes.Reader
-	rawInput *bytes.Buffer
+	tlsConn netproxy.Conn
+	// input and rawInput refer to the outer TLS conn's own record buffers;
+	// see visionTLSReadBuffers. input is nil once the commandPaddingDirect
+	// handoff drained it.
+	input *bytes.Reader
+	// rawInput locates the outer TLS conn's rawInput field and is resolved
+	// at use time, so rawInputDrained, not a nil handle, records that the
+	// commandPaddingDirect handoff consumed it.
+	rawInput        visionTLSRawInput
+	rawInputDrained bool
 
 	needHandshake              bool
 	handshakeTimer             *time.Timer
@@ -128,8 +135,8 @@ func (vc *Conn) ReadBuffered() int {
 		if vc.input != nil {
 			own += vc.input.Len()
 		}
-		if vc.rawInput != nil {
-			own += vc.rawInput.Len()
+		if rawInput := vc.rawInput.get(); rawInput != nil {
+			own += rawInput.Len()
 		}
 		if vc.reader != nil && vc.reader.directRead {
 			src = vc.Conn
@@ -300,20 +307,24 @@ func (vc *Conn) read(b []byte) (int, error) {
 					return len(b), nil
 				}
 			}
-			if vc.rawInput != nil {
-				if vc.rawInput.Len() > 0 {
-					_n, err := vc.rawInput.Read(b[n:])
+			if !vc.rawInputDrained {
+				// The outer TLS conn may already hold the raw bytes that
+				// followed the direct frame; drain them from its current
+				// rawInput before reads go direct.
+				rawInput := vc.rawInput.get()
+				if rawInput != nil && rawInput.Len() > 0 {
+					_n, err := rawInput.Read(b[n:])
 					if err != nil {
 						return n + _n, err
 					}
 					n += _n
 				}
 				needReturn = true
-				if vc.rawInput.Len() == 0 {
-					vc.rawInput = nil
+				if rawInput == nil || rawInput.Len() == 0 {
+					vc.rawInputDrained = true
 				}
 			}
-			if vc.input == nil && vc.rawInput == nil {
+			if vc.input == nil && vc.rawInputDrained {
 				vc.toReadDirect = true
 				vc.reader.directRead = true
 			}

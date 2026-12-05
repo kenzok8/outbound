@@ -21,16 +21,20 @@ func (w *intrinsicConnWrapper) IntrinsicConn() netproxy.Conn {
 	return w.intrinsic
 }
 
-// requireResolvedTLSBuffers checks that NewConn resolved the TLS connection's
-// internal readers. input is always a value in the connection. rawInput is a
-// value in Go 1.27 crypto/tls and upstream uTLS, so it is always resolved;
-// Go 1.28 crypto/tls and the olicesx/utls fork pool it and keep it nil until
-// the connection has buffered input, which a connection that has not read a
-// record never has.
+// requireResolvedTLSBuffers checks that NewConn located the TLS connection's
+// internal record buffers. input is always a value in the connection, so it
+// is resolved directly. rawInput is a value in Go 1.27 crypto/tls and upstream
+// uTLS, and a *bytes.Buffer in Go 1.28 crypto/tls and the olicesx/utls fork
+// that is nil until the connection has buffered input, which a connection
+// that has not read a record never has; in both layouts the handle must
+// address the connection's own field.
 func requireResolvedTLSBuffers(t *testing.T, conn *Conn, tlsConn any) {
 	t.Helper()
 	if conn.input == nil {
 		t.Fatal("expected the internal input reader to be resolved")
+	}
+	if conn.rawInput.addr == nil {
+		t.Fatal("expected the internal rawInput field to be located")
 	}
 	field, ok := reflect.TypeOf(tlsConn).Elem().FieldByName("rawInput")
 	if !ok {
@@ -38,12 +42,18 @@ func requireResolvedTLSBuffers(t *testing.T, conn *Conn, tlsConn any) {
 	}
 	switch field.Type {
 	case reflect.TypeOf(bytes.Buffer{}):
-		if conn.rawInput == nil {
+		if conn.rawInput.byPointer {
+			t.Fatal("expected the embedded bytes.Buffer rawInput to be located by value")
+		}
+		if conn.rawInput.get() == nil {
 			t.Fatal("expected internal rawInput to be resolved")
 		}
 	case reflect.TypeOf((*bytes.Buffer)(nil)):
-		if conn.rawInput != nil {
-			t.Fatalf("expected no rawInput on a connection that has not buffered input, got %#v", conn.rawInput)
+		if !conn.rawInput.byPointer {
+			t.Fatal("expected the pooled *bytes.Buffer rawInput to be located by pointer")
+		}
+		if got := conn.rawInput.get(); got != nil {
+			t.Fatalf("expected no rawInput on a connection that has not buffered input, got %#v", got)
 		}
 	default:
 		t.Fatalf("unexpected rawInput type %v", field.Type)
