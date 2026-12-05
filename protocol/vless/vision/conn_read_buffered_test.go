@@ -8,6 +8,7 @@ import (
 	"net"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/daeuniverse/outbound/netproxy"
 )
@@ -104,7 +105,7 @@ func rbVisionConn(overlay netproxy.Conn, underlay net.Conn, input, rawInput stri
 		vc.input = bytes.NewReader([]byte(input))
 	}
 	if rawInput != "" {
-		vc.rawInput = bytes.NewBufferString(rawInput)
+		vc.rawInput = visionTLSRawInput{addr: unsafe.Pointer(bytes.NewBufferString(rawInput))}
 	}
 	vc.reader = &readWrapper{vision: vc}
 	return vc
